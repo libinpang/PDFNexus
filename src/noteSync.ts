@@ -20,6 +20,100 @@ export function extractWikilinkTarget(raw: string): string | null {
 	return null;
 }
 
+function stripLinkDecorators(raw: string): string {
+	const trimmed = raw.trim();
+	const wikilink = extractWikilinkTarget(trimmed);
+	const inner = wikilink ?? trimmed;
+	const withoutAlias = inner.split("|")[0] ?? inner;
+	const withoutSubpath = withoutAlias.split("#")[0] ?? withoutAlias;
+	return withoutSubpath.trim();
+}
+
+/**
+ * Recursively extracts all link target strings from a frontmatter property value.
+ * Handles quoted wikilinks ("[[pang2024.pdf]]"), unquoted YAML wikilinks (which
+ * YAML parsers turn into nested arrays [["pang2024.pdf"]]), YAML lists, and plain paths.
+ */
+export function extractLinkTargets(rawValue: unknown): string[] {
+	if (typeof rawValue === "string") {
+		const cleaned = stripLinkDecorators(rawValue);
+		return cleaned ? [cleaned] : [];
+	}
+	if (Array.isArray(rawValue)) {
+		const results: string[] = [];
+		for (const item of rawValue) {
+			results.push(...extractLinkTargets(item));
+		}
+		return results;
+	}
+	return [];
+}
+
+function getPropertyLinkCandidates(
+	cache: ReturnType<App["metadataCache"]["getFileCache"]>,
+	propKey: string,
+): string[] {
+	const candidates: string[] = [];
+	const fm = cache?.frontmatter;
+	if (fm && propKey in fm) {
+		candidates.push(...extractLinkTargets(fm[propKey]));
+	}
+	// Also inspect Obsidian's parsed frontmatterLinks (handles lists like "related pdf.0").
+	const fmLinks = cache?.frontmatterLinks;
+	if (Array.isArray(fmLinks)) {
+		const prefix = `${propKey}.`;
+		for (const entry of fmLinks) {
+			if (entry.key === propKey || entry.key.startsWith(prefix)) {
+				const cleaned = stripLinkDecorators(entry.link);
+				if (cleaned) candidates.push(cleaned);
+			}
+		}
+	}
+	return Array.from(new Set(candidates));
+}
+
+export function resolvePdfFileFromLink(
+	app: App,
+	linkTarget: string,
+	notePath: string,
+): TFile | null {
+	const cleaned = stripLinkDecorators(linkTarget);
+	if (!cleaned) return null;
+
+	const dest = app.metadataCache.getFirstLinkpathDest(cleaned, notePath);
+	if (dest instanceof TFile && dest.extension.toLowerCase() === "pdf") {
+		return dest;
+	}
+
+	const normTarget = normalizePath(cleaned);
+	const exact = app.vault.getAbstractFileByPath(normTarget);
+	if (exact instanceof TFile && exact.extension.toLowerCase() === "pdf") {
+		return exact;
+	}
+
+	const lowerTarget = normTarget.toLowerCase();
+	const isShortName = !normTarget.includes("/");
+	const pdfFiles = app.vault
+		.getFiles()
+		.filter((file) => file.extension.toLowerCase() === "pdf");
+
+	for (const pdf of pdfFiles) {
+		const normPdf = normalizePath(pdf.path).toLowerCase();
+		if (normPdf === lowerTarget || normPdf === `${lowerTarget}.pdf`) {
+			return pdf;
+		}
+		if (
+			isShortName &&
+			(pdf.name.toLowerCase() === lowerTarget ||
+				pdf.basename.toLowerCase() === lowerTarget)
+		) {
+			return pdf;
+		}
+	}
+
+	return null;
+}
+
 export function formatWikilink(app: App, file: TFile, sourcePath = ""): string {
 	const linktext = app.metadataCache.fileToLinktext(file, sourcePath);
 	return `[[${linktext}]]`;
@@ -46,11 +140,14 @@ export function findLinkedNotes(app: App, pdfFile: TFile, sourceProperty: string
 
 	for (const mdFile of markdownFiles) {
 		const cache = app.metadataCache.getFileCache(mdFile);
-		const fm = cache?.frontmatter;
-		if (!fm || !(propKey in fm)) continue;
+		const candidates = getPropertyLinkCandidates(cache, propKey);
+		if (candidates.length === 0) continue;
 
-		const rawValue: unknown = fm[propKey];
-		if (matchesPdfPropertyValue(app, rawValue, mdFile.path, targetPath)) {
+		if (
+			candidates.some((linkTarget) =>
+				doesLinkMatchPdf(app, linkTarget, mdFile.path, pdfFile, targetPath),
+			)
+		) {
 			matched.push(mdFile);
 		}
 	}
@@ -58,29 +155,67 @@ export function findLinkedNotes(app: App, pdfFile: TFile, sourceProperty: string
 	return matched.sort((a, b) => b.stat.mtime - a.stat.mtime);
 }
 
+export function findSourcePdfFromNoteFrontmatter(
+	app: App,
+	noteFile: TFile,
+	sourceProperty: string,
+): TFile | null {
+	const propKey = sourceProperty.trim();
+	if (!propKey) return null;
+	const cache = app.metadataCache.getFileCache(noteFile);
+	const candidates = getPropertyLinkCandidates(cache, propKey);
+	for (const target of candidates) {
+		const resolved = resolvePdfFileFromLink(app, target, noteFile.path);
+		if (resolved) return resolved;
+	}
+	return null;
+}
+
+function doesLinkMatchPdf(
+	app: App,
+	linkTarget: string,
+	notePath: string,
+	pdfFile: TFile,
+	targetPdfPath: string,
+): boolean {
+	const cleaned = stripLinkDecorators(linkTarget);
+	if (!cleaned) return false;
+
+	const dest = app.metadataCache.getFirstLinkpathDest(cleaned, notePath);
+	if (dest && normalizePath(dest.path) === targetPdfPath) {
+		return true;
+	}
+
+	const normTarget = normalizePath(cleaned);
+	const lowerTarget = normTarget.toLowerCase();
+	const lowerTargetPdf = targetPdfPath.toLowerCase();
+	if (normTarget === targetPdfPath || lowerTarget === lowerTargetPdf) {
+		return true;
+	}
+
+	// Short wikilinks like [[pang2024.pdf]] or [[pang2024]] without a folder prefix.
+	if (!normTarget.includes("/")) {
+		const lowerName = pdfFile.name.toLowerCase();
+		const lowerBase = pdfFile.basename.toLowerCase();
+		if (lowerTarget === lowerName || lowerTarget === lowerBase) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 function matchesPdfPropertyValue(
 	app: App,
 	rawValue: unknown,
 	notePath: string,
+	pdfFile: TFile,
 	targetPdfPath: string,
 ): boolean {
-	if (typeof rawValue === "string") {
-		const linkTarget = extractWikilinkTarget(rawValue) ?? rawValue.trim();
-		const dest = app.metadataCache.getFirstLinkpathDest(linkTarget, notePath);
-		if (dest && normalizePath(dest.path) === targetPdfPath) {
-			return true;
-		}
-		if (normalizePath(linkTarget) === targetPdfPath) {
-			return true;
-		}
-		return false;
-	}
-	if (Array.isArray(rawValue)) {
-		return rawValue.some((item) =>
-			matchesPdfPropertyValue(app, item, notePath, targetPdfPath),
-		);
-	}
-	return false;
+	const targets = extractLinkTargets(rawValue);
+	return targets.some((target) =>
+		doesLinkMatchPdf(app, target, notePath, pdfFile, targetPdfPath),
+	);
 }
 
 export async function ensureFolderExists(app: App, folderPath: string): Promise<string> {
@@ -118,7 +253,7 @@ export async function linkNoteToPdfFrontmatter(
 			fm[propKey] = wikilink;
 			return;
 		}
-		if (matchesPdfPropertyValue(app, existing, noteFile.path, targetPath)) {
+		if (matchesPdfPropertyValue(app, existing, noteFile.path, pdfFile, targetPath)) {
 			return;
 		}
 		if (typeof existing === "string") {
@@ -146,12 +281,12 @@ export async function unlinkNoteFromPdfFrontmatter(
 		const existing = fm[propKey];
 		if (!existing) return;
 		if (typeof existing === "string") {
-			if (matchesPdfPropertyValue(app, existing, noteFile.path, targetPath)) {
+			if (matchesPdfPropertyValue(app, existing, noteFile.path, pdfFile, targetPath)) {
 				delete fm[propKey];
 			}
 		} else if (Array.isArray(existing)) {
 			const remaining = existing.filter(
-				(item) => !matchesPdfPropertyValue(app, item, noteFile.path, targetPath),
+				(item) => !matchesPdfPropertyValue(app, item, noteFile.path, pdfFile, targetPath),
 			);
 			if (remaining.length === 0) {
 				delete fm[propKey];

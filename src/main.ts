@@ -7,7 +7,7 @@ import {
 } from "obsidian";
 import { PROTOCOL_ACTION, VIEW_TYPE_PDF_NEXUS } from "./constants";
 import { PdfPickerModal } from "./modals";
-import { extractWikilinkTarget } from "./noteSync";
+import { findSourcePdfFromNoteFrontmatter } from "./noteSync";
 import { PDFNexusSettingTab } from "./settings";
 import { PDFNexusStore } from "./store";
 import { PDFNexusView } from "./view";
@@ -188,26 +188,11 @@ export default class PDFNexusPlugin extends Plugin {
 	}
 
 	private findSourcePdfFromNote(noteFile: TFile): TFile | null {
-		const propKey = this.store.settings.sourceProperty.trim();
-		if (!propKey) return null;
-		const fm = this.app.metadataCache.getFileCache(noteFile)?.frontmatter;
-		if (!fm || !(propKey in fm)) return null;
-
-		const raw: unknown = fm[propKey];
-		const candidate =
-			typeof raw === "string"
-				? raw
-				: Array.isArray(raw) && typeof raw[0] === "string"
-					? raw[0]
-					: null;
-		if (!candidate) return null;
-
-		const target = extractWikilinkTarget(candidate) ?? candidate.trim();
-		const dest = this.app.metadataCache.getFirstLinkpathDest(target, noteFile.path);
-		if (dest instanceof TFile && dest.extension.toLowerCase() === "pdf") {
-			return dest;
-		}
-		return null;
+		return findSourcePdfFromNoteFrontmatter(
+			this.app,
+			noteFile,
+			this.store.settings.sourceProperty,
+		);
 	}
 
 	async openPdfInNexus(
