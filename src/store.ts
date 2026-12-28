@@ -253,6 +253,41 @@ export class PDFNexusStore {
 		return removed;
 	}
 
+	batchUpdateColor(pdfPath: string, ids: string[], color: HighlightColorKey): number {
+		const doc = this.getDocument(pdfPath);
+		if (!doc || ids.length === 0) return 0;
+		const idSet = new Set(ids);
+		const now = Date.now();
+		let count = 0;
+		for (const ann of doc.annotations) {
+			if (!idSet.has(ann.id)) continue;
+			if (ann.color !== color) {
+				ann.color = color;
+				ann.updatedAt = now;
+				count += 1;
+			}
+		}
+		if (count > 0) {
+			this.scheduleSave();
+			this.emit();
+		}
+		return count;
+	}
+
+	batchDeleteAnnotations(pdfPath: string, ids: string[]): number {
+		const doc = this.getDocument(pdfPath);
+		if (!doc || ids.length === 0) return 0;
+		const idSet = new Set(ids);
+		const before = doc.annotations.length;
+		doc.annotations = doc.annotations.filter((ann) => !idSet.has(ann.id));
+		const removed = before - doc.annotations.length;
+		if (removed > 0) {
+			this.scheduleSave();
+			this.emit();
+		}
+		return removed;
+	}
+
 	setDocumentState(
 		pdfPath: string,
 		patch: Partial<Pick<PdfDocumentRecord, "lastOpenedPage" | "lastZoom" | "lastNotePath">>,

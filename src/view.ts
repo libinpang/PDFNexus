@@ -10,6 +10,7 @@ import {
 import { COLOR_MAP, HIGHLIGHT_COLORS, VIEW_TYPE_PDF_NEXUS } from "./constants";
 import {
 	AnnotationCommentModal,
+	ConfirmModal,
 	CreateLinkedNoteModal,
 	LinkExistingNoteModal,
 	PdfPickerModal,
@@ -49,12 +50,14 @@ interface PageSlot {
 	wrapperEl: HTMLElement;
 	canvasEl: HTMLCanvasElement;
 	textLayerEl: HTMLElement;
+	searchLayerEl: HTMLElement;
 	overlayLayerEl: HTMLElement;
 	drawLayerEl: HTMLElement;
 	baseWidth: number;
 	baseHeight: number;
 	renderedScale: number | null;
 	renderTask: PdfJsRenderTask | null;
+	renderToken: number;
 	isRendering: boolean;
 }
 
@@ -91,6 +94,7 @@ export class PDFNexusView extends ItemView {
 	private currentFile: TFile | null = null;
 	private pdfJs: PdfJsLib | null = null;
 	private pdfDoc: PdfJsDocumentProxy | null = null;
+	private renderedOwnerDoc: Document | null = null;
 	private pageSlots: PageSlot[] = [];
 	private intersectionObserver: IntersectionObserver | null = null;
 	private unsubscribeStore: (() => void) | null = null;
@@ -104,11 +108,16 @@ export class PDFNexusView extends ItemView {
 	private sidebarFilter: SidebarFilter = "all";
 	private selectedAnnotationId: string | null = null;
 	private pulsedAnnotationId: string | null = null;
+	private multiSelectMode = false;
+	private selectedIds: Set<string> = new Set();
+	private lastSelectedAnchorId: string | null = null;
+	private visibleAnnotationIds: string[] = [];
 
 	private linkedNotes: TFile[] = [];
 	private activeNotePath: string | null = null;
 
 	private searchOpen = false;
+	private searchQuery = "";
 	private searchHits: SearchHit[] = [];
 	private searchActiveIdx = -1;
 	private searchCancel: { cancelled: boolean } | null = null;
@@ -124,12 +133,14 @@ export class PDFNexusView extends ItemView {
 	private searchStatusEl!: HTMLElement;
 	private searchResultsEl!: HTMLElement;
 	private bodyEl!: HTMLElement;
+	private stageEl!: HTMLElement;
 	private scrollerEl!: HTMLElement;
 	private pagesHostEl!: HTMLElement;
 	private sidebarEl!: HTMLElement;
 	private sidebarListEl!: HTMLElement;
 	private linkedNotesEl!: HTMLElement;
 	private syncBarEl!: HTMLElement;
+	private batchBarEl!: HTMLElement;
 	private filterRowEl!: HTMLElement;
 	private pageInputEl!: HTMLInputElement;
 	private totalPagesEl!: HTMLElement;
@@ -138,7 +149,9 @@ export class PDFNexusView extends ItemView {
 	private toolButtons: Map<ReaderTool, HTMLButtonElement> = new Map();
 	private colorButtons: Map<HighlightColorKey, HTMLButtonElement> = new Map();
 	private selectionToolbarEl: HTMLElement | null = null;
+	private selectionToolbarCleanup: (() => void) | null = null;
 	private popoverEl: HTMLElement | null = null;
+	private popoverCleanup: (() => void) | null = null;
 
 	// Drag state for area capture
 	private dragState: {
@@ -171,6 +184,14 @@ export class PDFNexusView extends ItemView {
 
 	getIcon(): string {
 		return "file-text";
+	}
+
+	private getDoc(): Document {
+		return this.contentEl.ownerDocument ?? document;
+	}
+
+	private getWin(): Window {
+		return this.getDoc().defaultView ?? window;
 	}
 
 	getCurrentFile(): TFile | null {
@@ -207,10 +228,11 @@ export class PDFNexusView extends ItemView {
 		this.contentEl.addClass("pnx-root");
 
 		this.buildToolbar();
-		this.buildSearchBar();
 
 		this.bodyEl = this.contentEl.createDiv({ cls: "pnx-body" });
-		this.scrollerEl = this.bodyEl.createDiv({ cls: "pnx-scroller" });
+		this.stageEl = this.bodyEl.createDiv({ cls: "pnx-reader-stage" });
+		this.buildSearchBar();
+		this.scrollerEl = this.stageEl.createDiv({ cls: "pnx-scroller" });
 		this.pagesHostEl = this.scrollerEl.createDiv({ cls: "pnx-pages" });
 
 		this.sidebarEl = this.bodyEl.createDiv({ cls: "pnx-sidebar" });
@@ -237,25 +259,11 @@ export class PDFNexusView extends ItemView {
 			this.handleTextSelection(evt);
 		});
 
-		this.registerDomEvent(document, "mousedown", (evt) => {
-			const target = evt.target as Node | null;
+		this.registerDomEvent(this.contentEl, "mousedown", (evt) => {
+			const target = evt.target as Element | null;
 			if (!target) return;
 			if (
-				this.selectionToolbarEl &&
-				!this.selectionToolbarEl.contains(target)
-			) {
-				this.hideSelectionToolbar();
-			}
-			if (
-				this.popoverEl &&
-				!this.popoverEl.contains(target) &&
-				!(target instanceof HTMLElement && target.closest(".pnx-ann-rect"))
-			) {
-				this.hidePopover();
-			}
-			if (
 				this.selectedAnnotationId &&
-				target instanceof HTMLElement &&
 				!target.closest(".pnx-ann-rect") &&
 				!target.closest(".pnx-popover") &&
 				!target.closest(".pnx-ann-card") &&
@@ -276,6 +284,8 @@ export class PDFNexusView extends ItemView {
 				this.hidePopover();
 				if (this.searchOpen) {
 					this.toggleSearch(false);
+				} else if (this.multiSelectMode || this.selectedIds.size > 0) {
+					this.exitMultiSelectMode();
 				}
 			}
 		});
@@ -294,6 +304,23 @@ export class PDFNexusView extends ItemView {
 					this.refreshLinkedNotes();
 					this.renderSidebarAnnotations();
 					this.updateHeaderTitle();
+				}
+			}),
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("layout-change", () => {
+				if (
+					this.currentFile &&
+					this.pdfDoc &&
+					this.renderedOwnerDoc &&
+					this.renderedOwnerDoc !== this.getDoc()
+				) {
+					// Tab moved between main window and a popout window: rebind PDF.js
+					// document, font loading, canvas ownership, and IntersectionObserver.
+					const file = this.currentFile;
+					const page = this.currentPage;
+					void this.loadPdfFile(file, page, undefined, true);
 				}
 			}),
 		);
@@ -453,12 +480,12 @@ export class PDFNexusView extends ItemView {
 	}
 
 	private buildSearchBar(): void {
-		this.searchBarEl = this.contentEl.createDiv({ cls: "pnx-search-bar is-hidden" });
+		this.searchBarEl = this.stageEl.createDiv({ cls: "pnx-search-bar is-hidden" });
 
 		const row = this.searchBarEl.createDiv({ cls: "pnx-search-row" });
 		this.searchInputEl = row.createEl("input", {
 			cls: "pnx-search-input",
-			attr: { type: "text", placeholder: "Search text in PDF…" },
+			attr: { type: "text", placeholder: "Search PDF…" },
 		});
 		this.searchStatusEl = row.createSpan({ cls: "pnx-search-status", text: "" });
 
@@ -492,7 +519,7 @@ export class PDFNexusView extends ItemView {
 			if (searchDebounce !== null) window.clearTimeout(searchDebounce);
 			searchDebounce = window.setTimeout(() => {
 				void this.runSearch(this.searchInputEl.value);
-			}, 260);
+			}, 220);
 		});
 	}
 
@@ -504,8 +531,40 @@ export class PDFNexusView extends ItemView {
 				this.searchInputEl.focus();
 				this.searchInputEl.select();
 			}, 20);
-		} else if (this.searchCancel) {
-			this.searchCancel.cancelled = true;
+			if (this.searchQuery) {
+				this.refreshAllSearchHighlights();
+			}
+		} else {
+			if (this.searchCancel) {
+				this.searchCancel.cancelled = true;
+			}
+			this.clearAllSearchHighlights();
+		}
+	}
+
+	private renderSnippetWithHighlight(parent: HTMLElement, snippet: string, query: string): void {
+		const trimmed = query.trim();
+		if (!trimmed) {
+			parent.setText(snippet);
+			return;
+		}
+		const lowerSnippet = snippet.toLowerCase();
+		const lowerQuery = trimmed.toLowerCase();
+		let cursor = 0;
+		while (cursor < snippet.length) {
+			const idx = lowerSnippet.indexOf(lowerQuery, cursor);
+			if (idx === -1) {
+				parent.appendText(snippet.slice(cursor));
+				break;
+			}
+			if (idx > cursor) {
+				parent.appendText(snippet.slice(cursor, idx));
+			}
+			parent.createEl("mark", {
+				cls: "pnx-snippet-mark",
+				text: snippet.slice(idx, idx + trimmed.length),
+			});
+			cursor = idx + trimmed.length;
 		}
 	}
 
@@ -516,72 +575,195 @@ export class PDFNexusView extends ItemView {
 		this.searchResultsEl.empty();
 		this.searchHits = [];
 		this.searchActiveIdx = -1;
+		this.searchQuery = query.trim();
 
-		const trimmed = query.trim();
-		if (!trimmed || !this.pdfDoc) {
+		if (!this.searchQuery || !this.pdfDoc) {
 			this.searchStatusEl.setText("");
+			this.clearAllSearchHighlights();
 			return;
 		}
 
 		const token = { cancelled: false };
 		this.searchCancel = token;
-		this.searchStatusEl.setText("Searching…");
+		this.searchStatusEl.setText("…");
 
-		const hits = await searchPdfPages(this.pdfDoc, trimmed, token);
+		const hits = await searchPdfPages(this.pdfDoc, this.searchQuery, token);
 		if (token.cancelled) return;
 
 		this.searchHits = hits;
-		this.searchStatusEl.setText(hits.length === 0 ? "0 matches" : `${hits.length} matches`);
+		if (hits.length === 0) {
+			this.searchStatusEl.setText("0 / 0");
+			this.clearAllSearchHighlights();
+			return;
+		}
 
 		for (let i = 0; i < Math.min(hits.length, 40); i++) {
 			const hit = hits[i]!;
 			const item = this.searchResultsEl.createDiv({ cls: "pnx-search-hit" });
 			item.createSpan({ cls: "pnx-search-hit-page", text: `p.${hit.page}` });
-			item.createSpan({ cls: "pnx-search-hit-snippet", text: hit.snippet });
+			const snippetEl = item.createSpan({ cls: "pnx-search-hit-snippet" });
+			this.renderSnippetWithHighlight(snippetEl, hit.snippet, this.searchQuery);
 			item.addEventListener("click", () => {
 				this.searchActiveIdx = i;
-				this.highlightActiveSearchHit();
-				this.goToPage(hit.page);
+				void this.highlightAndScrollToActiveSearchHit();
 			});
 		}
 
-		if (hits.length > 0) {
-			this.searchActiveIdx = 0;
-			this.highlightActiveSearchHit();
-		}
+		this.searchActiveIdx = 0;
+		await this.highlightAndScrollToActiveSearchHit();
 	}
 
 	private stepSearchHit(delta: number): void {
 		if (this.searchHits.length === 0) return;
 		this.searchActiveIdx =
 			(this.searchActiveIdx + delta + this.searchHits.length) % this.searchHits.length;
-		const hit = this.searchHits[this.searchActiveIdx];
-		if (hit) {
-			this.highlightActiveSearchHit();
-			this.goToPage(hit.page);
-		}
+		void this.highlightAndScrollToActiveSearchHit();
 	}
 
-	private highlightActiveSearchHit(): void {
+	private async highlightAndScrollToActiveSearchHit(): Promise<void> {
+		if (this.searchHits.length === 0 || this.searchActiveIdx < 0) return;
+		const hit = this.searchHits[this.searchActiveIdx];
+		if (!hit) return;
+
 		this.searchStatusEl.setText(
 			`${this.searchActiveIdx + 1} / ${this.searchHits.length}`,
 		);
 		const items = this.searchResultsEl.querySelectorAll(".pnx-search-hit");
 		items.forEach((el, idx) => {
 			el.classList.toggle("is-active", idx === this.searchActiveIdx);
+			if (idx === this.searchActiveIdx && el instanceof HTMLElement) {
+				el.scrollIntoView({ block: "nearest" });
+			}
 		});
+
+		const slot = this.pageSlots[hit.page - 1];
+		if (!slot) {
+			this.goToPage(hit.page);
+			return;
+		}
+
+		this.currentPage = hit.page;
+		this.pageInputEl.value = String(hit.page);
+
+		if (slot.renderedScale !== this.zoom) {
+			slot.wrapperEl.scrollIntoView({ behavior: "auto", block: "start" });
+			await this.renderPage(slot);
+		}
+
+		this.refreshAllSearchHighlights();
+		const activeMatchEl = slot.searchLayerEl.querySelector(".pnx-search-match.is-active");
+		if (activeMatchEl instanceof HTMLElement) {
+			activeMatchEl.scrollIntoView({ behavior: "smooth", block: "center" });
+		} else {
+			slot.wrapperEl.scrollIntoView({ behavior: "smooth", block: "start" });
+		}
+	}
+
+	private clearAllSearchHighlights(): void {
+		for (const slot of this.pageSlots) {
+			slot.searchLayerEl.empty();
+		}
+	}
+
+	private refreshAllSearchHighlights(): void {
+		for (const slot of this.pageSlots) {
+			this.renderSearchHighlightsForPage(slot);
+		}
+	}
+
+	private renderSearchHighlightsForPage(slot: PageSlot): void {
+		slot.searchLayerEl.empty();
+		const needle = this.searchQuery.trim().toLowerCase();
+		if (!this.searchOpen || !needle || slot.renderedScale === null) return;
+
+		const doc = this.getDoc();
+		const nodes: Array<{ node: Text; start: number; end: number }> = [];
+		const walker = doc.createTreeWalker(slot.textLayerEl, NodeFilter.SHOW_TEXT);
+		let fullText = "";
+		let current = walker.nextNode();
+		while (current) {
+			const textNode = current as Text;
+			const value = textNode.nodeValue ?? "";
+			if (value.length > 0) {
+				const start = fullText.length;
+				fullText += value;
+				nodes.push({ node: textNode, start, end: fullText.length });
+			}
+			current = walker.nextNode();
+		}
+		if (!fullText) return;
+
+		const lowerFull = fullText.toLowerCase();
+		const pageBounds = slot.wrapperEl.getBoundingClientRect();
+		if (pageBounds.width <= 0 || pageBounds.height <= 0) return;
+
+		const activeHit = this.searchHits[this.searchActiveIdx];
+		const activeMatchIdxOnPage =
+			activeHit && activeHit.page === slot.pageNumber
+				? activeHit.matchIndexInPage
+				: -1;
+
+		const resolveOffset = (charIdx: number): { node: Text; offset: number } | null => {
+			for (const entry of nodes) {
+				if (charIdx >= entry.start && charIdx <= entry.end) {
+					return { node: entry.node, offset: charIdx - entry.start };
+				}
+			}
+			return null;
+		};
+
+		let searchFrom = 0;
+		let matchIdx = 0;
+		let paintedActive = false;
+		const matchEls: HTMLElement[] = [];
+
+		while (searchFrom < lowerFull.length) {
+			const foundIdx = lowerFull.indexOf(needle, searchFrom);
+			if (foundIdx === -1) break;
+			const startPos = resolveOffset(foundIdx);
+			const endPos = resolveOffset(foundIdx + needle.length);
+			if (startPos && endPos) {
+				const range = doc.createRange();
+				range.setStart(startPos.node, startPos.offset);
+				range.setEnd(endPos.node, endPos.offset);
+				const clientRects = Array.from(range.getClientRects()).filter(
+					(r) => r.width > 1 && r.height > 1,
+				);
+				const isActive = matchIdx === activeMatchIdxOnPage;
+				if (isActive) paintedActive = true;
+				for (const r of clientRects) {
+					const el = slot.searchLayerEl.createDiv({
+						cls: `pnx-search-match${isActive ? " is-active" : ""}`,
+					});
+					el.style.left = `${((r.left - pageBounds.left) / pageBounds.width) * 100}%`;
+					el.style.top = `${((r.top - pageBounds.top) / pageBounds.height) * 100}%`;
+					el.style.width = `${(r.width / pageBounds.width) * 100}%`;
+					el.style.height = `${(r.height / pageBounds.height) * 100}%`;
+					matchEls.push(el);
+				}
+			}
+			matchIdx += 1;
+			searchFrom = foundIdx + Math.max(1, needle.length);
+		}
+
+		// Fallback highlight first match on page if DOM/textContent whitespace differed slightly.
+		if (activeMatchIdxOnPage >= 0 && !paintedActive && matchEls[0]) {
+			matchEls[0].addClass("is-active");
+		}
 	}
 
 	private buildSidebar(): void {
 		this.linkedNotesEl = this.sidebarEl.createDiv({ cls: "pnx-linked-notes" });
 		this.syncBarEl = this.sidebarEl.createDiv({ cls: "pnx-sync-bar" });
 		this.filterRowEl = this.sidebarEl.createDiv({ cls: "pnx-filter-row" });
+		this.batchBarEl = this.sidebarEl.createDiv({ cls: "pnx-batch-bar is-hidden" });
 		this.sidebarListEl = this.sidebarEl.createDiv({ cls: "pnx-ann-list" });
 		this.renderFilterRow();
 	}
 
 	private renderFilterRow(): void {
 		this.filterRowEl.empty();
+		const track = this.filterRowEl.createDiv({ cls: "pnx-filter-track" });
 		const filters: Array<{ key: SidebarFilter; label: string }> = [
 			{ key: "all", label: "All" },
 			{ key: "text", label: "Text" },
@@ -589,7 +771,7 @@ export class PDFNexusView extends ItemView {
 			{ key: "unsynced", label: "Unsynced" },
 		];
 		for (const f of filters) {
-			const btn = this.filterRowEl.createEl("button", {
+			const btn = track.createEl("button", {
 				cls: `pnx-filter-btn${this.sidebarFilter === f.key ? " is-active" : ""}`,
 				text: f.label,
 				attr: { type: "button" },
@@ -600,6 +782,23 @@ export class PDFNexusView extends ItemView {
 				this.renderSidebarAnnotations();
 			});
 		}
+
+		const selectToggleBtn = this.makeIconButton(
+			this.filterRowEl,
+			"list-checks",
+			this.multiSelectMode ? "Exit multi-select" : "Select multiple annotations",
+			() => {
+				if (this.multiSelectMode) {
+					this.exitMultiSelectMode();
+				} else {
+					this.multiSelectMode = true;
+					this.renderFilterRow();
+					this.renderSidebarAnnotations();
+				}
+			},
+		);
+		selectToggleBtn.addClass("pnx-select-toggle-btn");
+		selectToggleBtn.toggleClass("is-active", this.multiSelectMode);
 	}
 
 	private makeIconButton(
@@ -659,12 +858,17 @@ export class PDFNexusView extends ItemView {
 		file: TFile,
 		targetPage?: number,
 		focusAnnotationId?: string,
+		forceReload = false,
 	): Promise<void> {
 		const token = ++this.loadToken;
 		this.pendingOpenPage = targetPage ?? null;
 		this.pendingAnnotationId = focusAnnotationId ?? null;
 
-		const isSameFile = this.currentFile?.path === file.path && this.pdfDoc !== null;
+		const isSameFile =
+			!forceReload &&
+			this.currentFile?.path === file.path &&
+			this.pdfDoc !== null &&
+			this.renderedOwnerDoc === this.getDoc();
 		if (isSameFile) {
 			if (targetPage) {
 				this.goToPage(targetPage);
@@ -677,6 +881,11 @@ export class PDFNexusView extends ItemView {
 
 		await this.teardownPdf();
 		this.currentFile = file;
+		this.multiSelectMode = false;
+		this.selectedIds.clear();
+		this.lastSelectedAnchorId = null;
+		this.selectedAnnotationId = null;
+		this.renderFilterRow();
 		this.updateHeaderTitle();
 
 		const docRecord = this.store.getDocument(file.path);
@@ -695,12 +904,14 @@ export class PDFNexusView extends ItemView {
 
 		try {
 			this.pdfJs = await getPdfJs();
-			const doc = await loadPdfDocument(this.app, file);
+			const ownerDoc = this.getDoc();
+			const doc = await loadPdfDocument(this.app, file, ownerDoc);
 			if (token !== this.loadToken) {
 				await doc.destroy();
 				return;
 			}
 			this.pdfDoc = doc;
+			this.renderedOwnerDoc = ownerDoc;
 			this.totalPages = doc.numPages;
 			this.totalPagesEl.setText(`/ ${this.totalPages}`);
 			this.pageInputEl.max = String(this.totalPages);
@@ -736,10 +947,13 @@ export class PDFNexusView extends ItemView {
 			this.intersectionObserver = null;
 		}
 		for (const slot of this.pageSlots) {
+			slot.renderToken += 1;
 			slot.renderTask?.cancel();
 			slot.renderTask = null;
+			slot.isRendering = false;
 		}
 		this.pageSlots = [];
+		this.renderedOwnerDoc = null;
 		if (this.pdfDoc) {
 			const old = this.pdfDoc;
 			this.pdfDoc = null;
@@ -759,32 +973,37 @@ export class PDFNexusView extends ItemView {
 		const firstPage = await this.pdfDoc.getPage(1);
 		const firstViewport = firstPage.getViewport({ scale: 1 });
 
-		const fragment = document.createDocumentFragment();
+		const doc = this.getDoc();
+		const fragment = doc.createDocumentFragment();
 		for (let p = 1; p <= this.totalPages; p++) {
-			const wrapperEl = document.createElement("div");
+			const wrapperEl = doc.createElement("div");
 			wrapperEl.className = "pnx-page";
 			wrapperEl.dataset.pageNumber = String(p);
 			wrapperEl.style.width = `${Math.round(firstViewport.width * this.zoom)}px`;
 			wrapperEl.style.height = `${Math.round(firstViewport.height * this.zoom)}px`;
 
-			const canvasEl = document.createElement("canvas");
+			const canvasEl = doc.createElement("canvas");
 			canvasEl.className = "pnx-page-canvas";
 			wrapperEl.appendChild(canvasEl);
 
-			const textLayerEl = document.createElement("div");
+			const textLayerEl = doc.createElement("div");
 			textLayerEl.className = "pnx-text-layer textLayer";
 			wrapperEl.appendChild(textLayerEl);
 
-			const overlayLayerEl = document.createElement("div");
+			const searchLayerEl = doc.createElement("div");
+			searchLayerEl.className = "pnx-search-layer";
+			wrapperEl.appendChild(searchLayerEl);
+
+			const overlayLayerEl = doc.createElement("div");
 			overlayLayerEl.className = "pnx-annotation-layer";
 			wrapperEl.appendChild(overlayLayerEl);
 
-			const drawLayerEl = document.createElement("div");
+			const drawLayerEl = doc.createElement("div");
 			drawLayerEl.className = "pnx-draw-layer";
 			this.bindAreaDrawEvents(drawLayerEl, p);
 			wrapperEl.appendChild(drawLayerEl);
 
-			const pageBadge = document.createElement("div");
+			const pageBadge = doc.createElement("div");
 			pageBadge.className = "pnx-page-badge";
 			pageBadge.textContent = String(p);
 			wrapperEl.appendChild(pageBadge);
@@ -794,12 +1013,14 @@ export class PDFNexusView extends ItemView {
 				wrapperEl,
 				canvasEl,
 				textLayerEl,
+				searchLayerEl,
 				overlayLayerEl,
 				drawLayerEl,
 				baseWidth: firstViewport.width,
 				baseHeight: firstViewport.height,
 				renderedScale: null,
 				renderTask: null,
+				renderToken: 0,
 				isRendering: false,
 			};
 			this.pageSlots.push(slot);
@@ -840,15 +1061,22 @@ export class PDFNexusView extends ItemView {
 
 	private async renderPage(slot: PageSlot): Promise<void> {
 		if (!this.pdfDoc || !this.pdfJs) return;
-		if (slot.renderedScale === this.zoom || slot.isRendering) return;
-
-		slot.isRendering = true;
 		const targetScale = this.zoom;
+		if (slot.renderedScale === targetScale && !slot.isRendering) return;
+		if (slot.isRendering && slot.renderedScale === targetScale) return;
+
+		// Cancel any stale in-flight render on this slot and claim a fresh token so
+		// an older cancelled promise can never clear state for a newer render.
+		const myToken = ++slot.renderToken;
+		if (slot.renderTask) {
+			slot.renderTask.cancel();
+			slot.renderTask = null;
+		}
+		slot.isRendering = true;
 
 		try {
 			const page = await this.pdfDoc.getPage(slot.pageNumber);
-			if (this.zoom !== targetScale || !this.pdfDoc) {
-				slot.isRendering = false;
+			if (slot.renderToken !== myToken || this.zoom !== targetScale || !this.pdfDoc) {
 				return;
 			}
 
@@ -857,50 +1085,79 @@ export class PDFNexusView extends ItemView {
 			slot.baseHeight = baseVp.height;
 
 			const viewport = page.getViewport({ scale: targetScale });
-			const dpr = window.devicePixelRatio || 1;
-			const cssWidth = Math.round(viewport.width);
-			const cssHeight = Math.round(viewport.height);
+			const cssWidth = Math.max(1, Math.round(viewport.width));
+			const cssHeight = Math.max(1, Math.round(viewport.height));
+
+			// Cap backing store size so Chromium/Electron never silently blanks oversized canvases.
+			const rawDpr = this.getWin().devicePixelRatio || 1;
+			const maxDimScale = Math.min(8192 / Math.max(viewport.width, 1), 8192 / Math.max(viewport.height, 1));
+			const maxAreaScale = Math.sqrt(32_000_000 / Math.max(viewport.width * viewport.height, 1));
+			const dpr = Math.max(1, Math.min(rawDpr, maxDimScale, maxAreaScale));
 
 			slot.wrapperEl.style.width = `${cssWidth}px`;
 			slot.wrapperEl.style.height = `${cssHeight}px`;
 
-			slot.canvasEl.width = Math.max(1, Math.floor(viewport.width * dpr));
-			slot.canvasEl.height = Math.max(1, Math.floor(viewport.height * dpr));
-			slot.canvasEl.style.width = `${cssWidth}px`;
-			slot.canvasEl.style.height = `${cssHeight}px`;
+			// Render to an offscreen canvas first and blit atomically once complete so
+			// zoomed/re-rendered pages never flash blank white or show partial draws.
+			const doc = this.getDoc();
+			const bufferCanvas = doc.createElement("canvas");
+			bufferCanvas.width = Math.max(1, Math.floor(viewport.width * dpr));
+			bufferCanvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+			const bufferCtx = bufferCanvas.getContext("2d", { alpha: false });
+			if (!bufferCtx) return;
 
-			const ctx = slot.canvasEl.getContext("2d");
-			if (!ctx) return;
-
-			slot.renderTask?.cancel();
-			ctx.setTransform(1, 0, 0, 1, 0, 0);
-			ctx.fillStyle = "#ffffff";
-			ctx.fillRect(0, 0, slot.canvasEl.width, slot.canvasEl.height);
+			bufferCtx.fillStyle = "#ffffff";
+			bufferCtx.fillRect(0, 0, bufferCanvas.width, bufferCanvas.height);
 
 			const renderTask = page.render({
-				canvasContext: ctx,
+				canvasContext: bufferCtx,
 				viewport,
 				transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
 			});
 			slot.renderTask = renderTask;
 			await renderTask.promise;
 
-			if (this.zoom !== targetScale || !this.pdfDoc) return;
+			if (slot.renderToken !== myToken || this.zoom !== targetScale || !this.pdfDoc) {
+				return;
+			}
+
+			slot.canvasEl.width = bufferCanvas.width;
+			slot.canvasEl.height = bufferCanvas.height;
+			slot.canvasEl.style.width = `${cssWidth}px`;
+			slot.canvasEl.style.height = `${cssHeight}px`;
+			const visibleCtx = slot.canvasEl.getContext("2d", { alpha: false });
+			if (visibleCtx) {
+				visibleCtx.drawImage(bufferCanvas, 0, 0);
+			}
 
 			const textContent = await page.getTextContent();
-			if (this.zoom !== targetScale || !this.pdfDoc) return;
+			if (slot.renderToken !== myToken || this.zoom !== targetScale || !this.pdfDoc) {
+				return;
+			}
 
 			await renderTextLayerOverlay(this.pdfJs, textContent, slot.textLayerEl, viewport);
+			if (slot.renderToken !== myToken || this.zoom !== targetScale || !this.pdfDoc) {
+				return;
+			}
+
 			slot.renderedScale = targetScale;
 			this.renderPageOverlays(slot);
+			this.renderSearchHighlightsForPage(slot);
 		} catch (err) {
-			if (err && typeof err === "object" && "name" in err && err.name === "RenderingCancelledException") {
+			if (
+				err &&
+				typeof err === "object" &&
+				"name" in err &&
+				err.name === "RenderingCancelledException"
+			) {
 				return;
 			}
 			console.error(`PDFNexus failed rendering page ${slot.pageNumber}:`, err);
 		} finally {
-			slot.isRendering = false;
-			slot.renderTask = null;
+			if (slot.renderToken === myToken) {
+				slot.isRendering = false;
+				slot.renderTask = null;
+			}
 		}
 	}
 
@@ -916,7 +1173,10 @@ export class PDFNexusView extends ItemView {
 		}
 
 		for (const slot of this.pageSlots) {
+			slot.renderToken += 1;
 			slot.renderTask?.cancel();
+			slot.renderTask = null;
+			slot.isRendering = false;
 			slot.renderedScale = null;
 			slot.wrapperEl.style.width = `${Math.round(slot.baseWidth * this.zoom)}px`;
 			slot.wrapperEl.style.height = `${Math.round(slot.baseHeight * this.zoom)}px`;
@@ -1014,7 +1274,7 @@ export class PDFNexusView extends ItemView {
 
 		for (const ann of anns) {
 			const colorInfo = COLOR_MAP[ann.color];
-			const isSelected = ann.id === this.selectedAnnotationId;
+			const isSelected = ann.id === this.selectedAnnotationId || this.selectedIds.has(ann.id);
 			const isPulsed = ann.id === this.pulsedAnnotationId;
 
 			// Render highlight rects inside one isolated opacity group so overlapping
@@ -1061,6 +1321,10 @@ export class PDFNexusView extends ItemView {
 
 				el.addEventListener("click", (evt) => {
 					evt.stopPropagation();
+					if (evt.metaKey || evt.ctrlKey) {
+						this.toggleMultiSelect(ann.id, false);
+						return;
+					}
 					// Snapshot the clicked rect before refreshAllOverlays() recreates DOM nodes.
 					const anchorRect = el.getBoundingClientRect();
 					this.selectedAnnotationId = ann.id;
@@ -1091,7 +1355,8 @@ export class PDFNexusView extends ItemView {
 
 	private handleTextSelection(evt: MouseEvent): void {
 		if (!this.currentFile) return;
-		const selection = window.getSelection();
+		const win = this.getWin();
+		const selection = win.getSelection();
 		if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
 			this.hideSelectionToolbar();
 			return;
@@ -1104,8 +1369,8 @@ export class PDFNexusView extends ItemView {
 
 		const range = selection.getRangeAt(0);
 		const commonEl =
-			range.commonAncestorContainer instanceof HTMLElement
-				? range.commonAncestorContainer
+			range.commonAncestorContainer.nodeType === 1
+				? (range.commonAncestorContainer as Element)
 				: range.commonAncestorContainer.parentElement;
 		const pageEl = commonEl?.closest(".pnx-page") as HTMLElement | null;
 		if (!pageEl) return;
@@ -1161,12 +1426,14 @@ export class PDFNexusView extends ItemView {
 		rects: NormalizedRect[],
 	): void {
 		this.hideSelectionToolbar();
-		const bar = document.body.createDiv({ cls: "pnx-selection-bar" });
+		const doc = this.getDoc();
+		const win = this.getWin();
+		const bar = doc.body.createDiv({ cls: "pnx-selection-bar" });
 		const estimatedWidth = 280;
 		const centerX = selectionBounds.left + selectionBounds.width / 2;
-		const left = Math.max(12, Math.min(window.innerWidth - estimatedWidth - 12, centerX - estimatedWidth / 2));
+		const left = Math.max(12, Math.min(win.innerWidth - estimatedWidth - 12, centerX - estimatedWidth / 2));
 		const aboveTop = selectionBounds.top - 46;
-		const top = aboveTop >= 12 ? aboveTop : Math.min(window.innerHeight - 52, selectionBounds.bottom + 8);
+		const top = aboveTop >= 12 ? aboveTop : Math.min(win.innerHeight - 52, selectionBounds.bottom + 8);
 		bar.style.left = `${left}px`;
 		bar.style.top = `${top}px`;
 
@@ -1178,7 +1445,7 @@ export class PDFNexusView extends ItemView {
 			dot.style.backgroundColor = opt.hex;
 			dot.addEventListener("mousedown", (e) => e.preventDefault());
 			dot.addEventListener("click", () => {
-				window.getSelection()?.removeAllRanges();
+				win.getSelection()?.removeAllRanges();
 				this.hideSelectionToolbar();
 				void this.createTextAnnotation(pageNumber, "highlight", opt.key, text, rects, false);
 			});
@@ -1187,30 +1454,42 @@ export class PDFNexusView extends ItemView {
 		bar.createDiv({ cls: "pnx-sep" });
 
 		const ulBtn = this.makeIconButton(bar, "underline", "Underline", () => {
-			window.getSelection()?.removeAllRanges();
+			win.getSelection()?.removeAllRanges();
 			this.hideSelectionToolbar();
 			void this.createTextAnnotation(pageNumber, "underline", this.activeColor, text, rects, false);
 		});
 		ulBtn.addEventListener("mousedown", (e) => e.preventDefault());
 
 		const commentBtn = this.makeIconButton(bar, "message-square-plus", "Highlight with comment", () => {
-			window.getSelection()?.removeAllRanges();
+			win.getSelection()?.removeAllRanges();
 			this.hideSelectionToolbar();
 			void this.createTextAnnotation(pageNumber, "highlight", this.activeColor, text, rects, true);
 		});
 		commentBtn.addEventListener("mousedown", (e) => e.preventDefault());
 
 		const copyBtn = this.makeIconButton(bar, "copy", "Copy text", () => {
-			void navigator.clipboard.writeText(text);
+			void win.navigator.clipboard.writeText(text);
 			new Notice("Copied selected text.");
 			this.hideSelectionToolbar();
 		});
 		copyBtn.addEventListener("mousedown", (e) => e.preventDefault());
 
+		const onOutsideMouseDown = (evt: MouseEvent) => {
+			const target = evt.target as Node | null;
+			if (!target || !bar.contains(target)) {
+				this.hideSelectionToolbar();
+			}
+		};
+		doc.addEventListener("mousedown", onOutsideMouseDown);
+		this.selectionToolbarCleanup = () => {
+			doc.removeEventListener("mousedown", onOutsideMouseDown);
+		};
 		this.selectionToolbarEl = bar;
 	}
 
 	private hideSelectionToolbar(): void {
+		this.selectionToolbarCleanup?.();
+		this.selectionToolbarCleanup = null;
 		if (this.selectionToolbarEl) {
 			this.selectionToolbarEl.remove();
 			this.selectionToolbarEl = null;
@@ -1254,8 +1533,9 @@ export class PDFNexusView extends ItemView {
 			};
 
 			const onUp = () => {
-				window.removeEventListener("mousemove", onMove);
-				window.removeEventListener("mouseup", onUp);
+				const win = this.getWin();
+				win.removeEventListener("mousemove", onMove);
+				win.removeEventListener("mouseup", onUp);
 				const finished = this.dragState;
 				this.dragState = null;
 				rectEl.remove();
@@ -1269,8 +1549,9 @@ export class PDFNexusView extends ItemView {
 				}
 			};
 
-			window.addEventListener("mousemove", onMove);
-			window.addEventListener("mouseup", onUp);
+			const win = this.getWin();
+			win.addEventListener("mousemove", onMove);
+			win.addEventListener("mouseup", onUp);
 		});
 	}
 
@@ -1381,7 +1662,9 @@ export class PDFNexusView extends ItemView {
 		clickX?: number,
 	): void {
 		this.hidePopover();
-		const pop = document.body.createDiv({ cls: "pnx-popover" });
+		const doc = this.getDoc();
+		const win = this.getWin();
+		const pop = doc.body.createDiv({ cls: "pnx-popover" });
 		pop.style.visibility = "hidden";
 
 		const header = pop.createDiv({ cls: "pnx-popover-header" });
@@ -1486,21 +1769,35 @@ export class PDFNexusView extends ItemView {
 			typeof clickX === "number" ? clickX - popWidth / 2 : anchorRect.left;
 		const left = Math.max(
 			12,
-			Math.min(window.innerWidth - popWidth - 12, preferredLeft),
+			Math.min(win.innerWidth - popWidth - 12, preferredLeft),
 		);
 		const belowTop = anchorRect.bottom + 8;
 		const aboveTop = anchorRect.top - popHeight - 8;
 		const top =
-			belowTop + popHeight <= window.innerHeight - 12
+			belowTop + popHeight <= win.innerHeight - 12
 				? belowTop
 				: aboveTop >= 12
 					? aboveTop
-					: Math.max(12, window.innerHeight - popHeight - 12);
+					: Math.max(12, win.innerHeight - popHeight - 12);
 
 		pop.style.left = `${left}px`;
 		pop.style.top = `${top}px`;
 		pop.style.visibility = "visible";
 
+		const onOutsideMouseDown = (evt: MouseEvent) => {
+			const target = evt.target as Element | null;
+			if (!target) {
+				this.hidePopover();
+				return;
+			}
+			if (!pop.contains(target) && !target.closest?.(".pnx-ann-rect")) {
+				this.hidePopover();
+			}
+		};
+		doc.addEventListener("mousedown", onOutsideMouseDown);
+		this.popoverCleanup = () => {
+			doc.removeEventListener("mousedown", onOutsideMouseDown);
+		};
 		this.popoverEl = pop;
 	}
 
@@ -1522,6 +1819,8 @@ export class PDFNexusView extends ItemView {
 	}
 
 	private hidePopover(): void {
+		this.popoverCleanup?.();
+		this.popoverCleanup = null;
 		if (this.popoverEl) {
 			this.popoverEl.remove();
 			this.popoverEl = null;
@@ -1638,29 +1937,21 @@ export class PDFNexusView extends ItemView {
 				const isActive = note.path === this.activeNotePath;
 				const row = this.linkedNotesEl.createDiv({
 					cls: `pnx-note-row${isActive ? " is-active" : ""}`,
-				});
-				const radio = row.createEl("input", {
 					attr: {
-						type: "radio",
-						name: "pnx-target-note",
+						role: "radio",
+						"aria-checked": String(isActive),
 						"aria-label": `Select ${note.basename} as sync target`,
 					},
 				});
-				radio.checked = isActive;
-				radio.addEventListener("change", () => {
-					this.activeNotePath = note.path;
-					if (this.currentFile) {
-						this.store.setDocumentState(this.currentFile.path, {
-							lastNotePath: note.path,
-						});
-					}
-					this.refreshLinkedNotesUi();
-					this.renderSidebarAnnotations();
+				const radio = row.createSpan({
+					cls: `pnx-note-radio${isActive ? " is-active" : ""}`,
 				});
+				radio.createSpan({ cls: "pnx-note-radio-dot" });
 
 				const nameEl = row.createSpan({ cls: "pnx-note-name", text: note.basename });
 				nameEl.setAttr("title", note.path);
-				nameEl.addEventListener("click", () => {
+
+				row.addEventListener("click", () => {
 					this.activeNotePath = note.path;
 					if (this.currentFile) {
 						this.store.setDocumentState(this.currentFile.path, {
@@ -1690,36 +1981,6 @@ export class PDFNexusView extends ItemView {
 			cls: "pnx-sync-summary",
 			text: `${total} annotations · ${unsynced.length} unsynced`,
 		});
-
-		if (unsynced.length > 0) {
-			const syncBtns = this.syncBarEl.createDiv({ cls: "pnx-sync-btns" });
-			if (targetNote) {
-				const syncAllBtn = syncBtns.createEl("button", {
-					cls: "pnx-sync-all-btn",
-					text: `Add ${unsynced.length} to note`,
-					attr: {
-						type: "button",
-						title: `Sync ${unsynced.length} unsynced annotation(s) to "${targetNote.basename}"`,
-					},
-				});
-				syncAllBtn.addEventListener("click", () => {
-					void this.syncAllUnsynced(targetNote);
-				});
-			}
-			const chooseBtn = this.makeIconButton(
-				syncBtns,
-				"folder-input",
-				targetNote
-					? `Choose another note for ${unsynced.length} unsynced annotation(s)…`
-					: `Choose a note to sync ${unsynced.length} unsynced annotation(s)…`,
-				() => {
-					this.openChooseNoteAndSyncModal(unsynced);
-				},
-			);
-			if (!targetNote) {
-				chooseBtn.addClass("pnx-sync-choose-primary");
-			}
-		}
 	}
 
 	openCreateNoteModal(): void {
@@ -1877,35 +2138,235 @@ export class PDFNexusView extends ItemView {
 		}
 	}
 
-	private async syncAllUnsynced(note: TFile): Promise<void> {
-		if (!this.currentFile) return;
-		const unsynced = this.store.getUnsyncedAnnotations(this.currentFile.path, note.path);
-		if (unsynced.length === 0) return;
+	private getSelectedAnnotations(): PdfAnnotation[] {
+		if (!this.currentFile || this.selectedIds.size === 0) return [];
+		return this.store
+			.getAnnotations(this.currentFile.path)
+			.filter((ann) => this.selectedIds.has(ann.id));
+	}
 
-		let count = 0;
-		for (const ann of unsynced) {
-			try {
-				const blockId = await syncAnnotationToNote(
-					this.app,
-					this.currentFile,
-					note,
-					ann,
-					this.store.settings,
-				);
-				this.store.recordNoteLink(this.currentFile.path, ann.id, note.path, blockId);
-				count += 1;
-			} catch (error) {
-				console.error("PDFNexus bulk sync error:", error);
+	private pruneMultiSelection(): void {
+		if (!this.currentFile || this.selectedIds.size === 0) return;
+		const existingIds = new Set(
+			this.store.getAnnotations(this.currentFile.path).map((a) => a.id),
+		);
+		for (const id of Array.from(this.selectedIds)) {
+			if (!existingIds.has(id)) {
+				this.selectedIds.delete(id);
 			}
 		}
-		new Notice(`Added ${count} annotation(s) to "${note.basename}".`);
+		if (this.lastSelectedAnchorId && !existingIds.has(this.lastSelectedAnchorId)) {
+			this.lastSelectedAnchorId = null;
+		}
+	}
+
+	private toggleMultiSelect(annotationId: string, shiftKey: boolean): void {
+		if (!this.multiSelectMode) {
+			this.multiSelectMode = true;
+			this.renderFilterRow();
+		}
+		if (shiftKey && this.lastSelectedAnchorId && this.visibleAnnotationIds.length > 0) {
+			const startIdx = this.visibleAnnotationIds.indexOf(this.lastSelectedAnchorId);
+			const endIdx = this.visibleAnnotationIds.indexOf(annotationId);
+			if (startIdx !== -1 && endIdx !== -1) {
+				const from = Math.min(startIdx, endIdx);
+				const to = Math.max(startIdx, endIdx);
+				for (let i = from; i <= to; i++) {
+					const id = this.visibleAnnotationIds[i];
+					if (id) this.selectedIds.add(id);
+				}
+				this.lastSelectedAnchorId = annotationId;
+				this.refreshAllOverlays();
+				this.renderSidebarAnnotations();
+				return;
+			}
+		}
+
+		if (this.selectedIds.has(annotationId)) {
+			this.selectedIds.delete(annotationId);
+		} else {
+			this.selectedIds.add(annotationId);
+		}
+		this.lastSelectedAnchorId = annotationId;
+		this.refreshAllOverlays();
+		this.renderSidebarAnnotations();
+	}
+
+	private selectAllVisible(): void {
+		for (const id of this.visibleAnnotationIds) {
+			this.selectedIds.add(id);
+		}
+		this.refreshAllOverlays();
+		this.renderSidebarAnnotations();
+	}
+
+	private clearMultiSelection(): void {
+		this.selectedIds.clear();
+		this.lastSelectedAnchorId = null;
+		this.refreshAllOverlays();
+		this.renderSidebarAnnotations();
+	}
+
+	private exitMultiSelectMode(): void {
+		this.multiSelectMode = false;
+		this.selectedIds.clear();
+		this.lastSelectedAnchorId = null;
+		this.renderFilterRow();
+		this.refreshAllOverlays();
+		this.renderSidebarAnnotations();
+	}
+
+	private renderBatchBar(): void {
+		if (!this.batchBarEl) return;
+		this.batchBarEl.empty();
+
+		const selected = this.getSelectedAnnotations();
+		if (!this.currentFile || (!this.multiSelectMode && selected.length === 0)) {
+			this.batchBarEl.addClass("is-hidden");
+			return;
+		}
+		this.batchBarEl.removeClass("is-hidden");
+
+		const topRow = this.batchBarEl.createDiv({ cls: "pnx-batch-top" });
+		topRow.createSpan({
+			cls: "pnx-batch-count",
+			text: `${selected.length} selected`,
+		});
+
+		const topLinks = topRow.createDiv({ cls: "pnx-batch-links" });
+		const allVisibleSelected =
+			this.visibleAnnotationIds.length > 0 &&
+			this.visibleAnnotationIds.every((id) => this.selectedIds.has(id));
+		if (!allVisibleSelected && this.visibleAnnotationIds.length > 0) {
+			const selectAllBtn = topLinks.createEl("button", {
+				cls: "pnx-batch-text-btn",
+				text: "Select all",
+				attr: { type: "button" },
+			});
+			selectAllBtn.addEventListener("click", () => this.selectAllVisible());
+		}
+
+		if (selected.length > 0) {
+			const clearBtn = topLinks.createEl("button", {
+				cls: "pnx-batch-text-btn",
+				text: "Clear",
+				attr: { type: "button" },
+			});
+			clearBtn.addEventListener("click", () => this.clearMultiSelection());
+		}
+
+		const doneBtn = topLinks.createEl("button", {
+			cls: "pnx-batch-text-btn pnx-batch-done-btn",
+			text: "Done",
+			attr: { type: "button" },
+		});
+		doneBtn.addEventListener("click", () => this.exitMultiSelectMode());
+
+		if (selected.length === 0) return;
+
+		const actionRow = this.batchBarEl.createDiv({ cls: "pnx-batch-actions" });
+		const targetNote = this.getActiveLinkedNote();
+
+		const syncBtn = actionRow.createEl("button", {
+			cls: "pnx-batch-sync-btn",
+			attr: {
+				type: "button",
+				title: targetNote
+					? `Sync ${selected.length} selected annotation(s) to "${targetNote.basename}"`
+					: "Choose a note to sync selected annotations",
+			},
+		});
+		const syncIcon = syncBtn.createSpan({ cls: "pnx-btn-icon" });
+		setIcon(syncIcon, targetNote ? "upload" : "folder-input");
+		syncBtn.createSpan({ text: targetNote ? "Sync" : "Sync to…" });
+		syncBtn.addEventListener("click", () => {
+			if (targetNote) {
+				void this.syncAnnotationsToChosenNote(selected, targetNote);
+			} else {
+				this.openChooseNoteAndSyncModal(selected);
+			}
+		});
+
+		if (targetNote) {
+			this.makeIconButton(
+				actionRow,
+				"folder-input",
+				"Sync selected to another note…",
+				() => {
+					this.openChooseNoteAndSyncModal(selected);
+				},
+			);
+		}
+
+		actionRow.createDiv({ cls: "pnx-batch-sep" });
+
+		const colorGroup = actionRow.createDiv({ cls: "pnx-batch-colors" });
+		for (const opt of HIGHLIGHT_COLORS) {
+			const dot = colorGroup.createEl("button", {
+				cls: "pnx-color-dot",
+				attr: {
+					type: "button",
+					title: `Set color to ${opt.label}`,
+					"aria-label": `Set color to ${opt.label}`,
+				},
+			});
+			dot.style.backgroundColor = opt.hex;
+			dot.addEventListener("click", () => {
+				if (!this.currentFile) return;
+				const ids = selected.map((a) => a.id);
+				const changed = this.store.batchUpdateColor(this.currentFile.path, ids, opt.key);
+				if (changed > 0) {
+					new Notice(`Updated color for ${changed} annotation(s).`);
+				}
+			});
+		}
+
+		actionRow.createDiv({ cls: "pnx-batch-sep" });
+
+		this.makeIconButton(actionRow, "link", "Copy jump links for selected", () => {
+			if (!this.currentFile) return;
+			const lines = selected.map((ann) => {
+				const url = buildPdfDeepLink(this.app, this.currentFile!.path, ann.page, ann.id);
+				const snippet = ann.text ? ` ${ann.text.slice(0, 80)}${ann.text.length > 80 ? "…" : ""}` : "";
+				return `- [p.${ann.page}](${url})${snippet}`;
+			});
+			void navigator.clipboard.writeText(lines.join("\n"));
+			new Notice(`Copied ${selected.length} jump link(s).`);
+		});
+
+		this.makeIconButton(actionRow, "trash-2", "Delete selected annotations", () => {
+			if (!this.currentFile) return;
+			const ids = selected.map((a) => a.id);
+			const pdfPath = this.currentFile.path;
+			new ConfirmModal(
+				this.app,
+				"Delete annotations",
+				`Delete ${ids.length} selected annotation(s) from PDFNexus? Linked note blocks will not be removed.`,
+				"Delete",
+				true,
+				() => {
+					const removed = this.store.batchDeleteAnnotations(pdfPath, ids);
+					this.selectedIds.clear();
+					this.lastSelectedAnchorId = null;
+					if (this.selectedAnnotationId && ids.includes(this.selectedAnnotationId)) {
+						this.selectedAnnotationId = null;
+					}
+					new Notice(`Deleted ${removed} annotation(s).`);
+				},
+			).open();
+		});
 	}
 
 	private renderSidebarAnnotations(): void {
 		if (!this.sidebarListEl) return;
 		this.sidebarListEl.empty();
 
-		if (!this.currentFile) return;
+		if (!this.currentFile) {
+			this.visibleAnnotationIds = [];
+			this.renderBatchBar();
+			return;
+		}
+		this.pruneMultiSelection();
 		const all = this.store.getAnnotations(this.currentFile.path);
 		const targetNote = this.getActiveLinkedNote();
 
@@ -1919,6 +2380,8 @@ export class PDFNexusView extends ItemView {
 			}
 			return true;
 		});
+		this.visibleAnnotationIds = filtered.map((a) => a.id);
+		this.renderBatchBar();
 
 		if (filtered.length === 0) {
 			this.sidebarListEl.createDiv({
@@ -1937,21 +2400,48 @@ export class PDFNexusView extends ItemView {
 			const isSyncedToTarget = targetNote
 				? ann.noteLinks.some((l) => l.notePath === targetNote.path)
 				: ann.noteLinks.length > 0;
+			const isChecked = this.selectedIds.has(ann.id);
 
 			const card = this.sidebarListEl.createDiv({
-				cls: `pnx-ann-card${ann.id === this.selectedAnnotationId ? " is-selected" : ""}`,
+				cls: `pnx-ann-card${ann.id === this.selectedAnnotationId ? " is-selected" : ""}${isChecked ? " is-checked" : ""}`,
 				attr: { "data-ann-id": ann.id },
 			});
 			card.style.borderLeftColor = colorInfo.hex;
 
 			const meta = card.createDiv({ cls: "pnx-card-meta" });
-			const pageBtn = meta.createEl("button", {
+			const metaLeft = meta.createDiv({ cls: "pnx-card-meta-left" });
+
+			if (this.multiSelectMode) {
+				const checkBtn = metaLeft.createEl("button", {
+					cls: `pnx-card-check${isChecked ? " is-checked" : ""}`,
+					attr: {
+						type: "button",
+						role: "checkbox",
+						"aria-checked": String(isChecked),
+						"aria-label": `Select annotation on page ${ann.page}`,
+						title: "Select (Shift+click for range)",
+					},
+				});
+				if (isChecked) {
+					setIcon(checkBtn, "check");
+				}
+				checkBtn.addEventListener("click", (evt) => {
+					evt.stopPropagation();
+					this.toggleMultiSelect(ann.id, evt.shiftKey);
+				});
+			}
+
+			const pageBtn = metaLeft.createEl("button", {
 				cls: "pnx-card-page",
 				text: `${ann.kind === "area" ? "Image" : ann.kind === "underline" ? "Underline" : "Highlight"} · p.${ann.page}`,
 				attr: { type: "button", title: "Jump to PDF location" },
 			});
 			pageBtn.addEventListener("click", (e) => {
 				e.stopPropagation();
+				if (this.multiSelectMode || e.metaKey || e.ctrlKey || e.shiftKey) {
+					this.toggleMultiSelect(ann.id, e.shiftKey);
+					return;
+				}
 				this.focusAnnotation(ann.id);
 			});
 
@@ -2091,7 +2581,12 @@ export class PDFNexusView extends ItemView {
 				menu.showAtMouseEvent(evt);
 			});
 
-			card.addEventListener("click", () => {
+			card.addEventListener("click", (evt) => {
+				if (this.multiSelectMode || evt.metaKey || evt.ctrlKey || evt.shiftKey) {
+					evt.preventDefault();
+					this.toggleMultiSelect(ann.id, evt.shiftKey);
+					return;
+				}
 				this.focusAnnotation(ann.id);
 			});
 		}

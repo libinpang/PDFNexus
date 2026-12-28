@@ -17,10 +17,26 @@ export async function getPdfJs(): Promise<PdfJsLib> {
 	return loaded;
 }
 
-export async function loadPdfDocument(app: App, file: TFile): Promise<PdfJsDocumentProxy> {
+export async function loadPdfDocument(
+	app: App,
+	file: TFile,
+	ownerDocument?: Document,
+): Promise<PdfJsDocumentProxy> {
 	const pdfjs = await getPdfJs();
 	const data = await app.vault.readBinary(file);
-	const task = pdfjs.getDocument({ data });
+	// Always disable @font-face injection (disableFontFace: true) so PDFNexus renders
+	// embedded fonts directly as isolated canvas glyph paths. This prevents:
+	// 1. Cross-PDF font-name collisions (e.g. g_d0_f1) with Obsidian's built-in PDF viewer
+	//    or other open PDFs turning text into another PDF's glyphs (garbled CJK/symbols).
+	// 2. Missing text in popped-out Obsidian windows where @font-face lives in main doc.
+	// Note: getTextContent() (selection/search/highlights) is unaffected.
+	const task = pdfjs.getDocument({
+		data: new Uint8Array(data),
+		useSystemFonts: true,
+		disableFontFace: true,
+		ownerDocument: ownerDocument ?? document,
+		isEvalSupported: false,
+	});
 	return await task.promise;
 }
 
@@ -76,14 +92,16 @@ function applyManualTextLayer(
 	const utilTransform = pdfjs.Util?.transform
 		? (m1: number[], m2: number[]) => pdfjs.Util!.transform(m1, m2)
 		: multiplyTransform;
+	const doc = container.ownerDocument ?? document;
+	const win = doc.defaultView ?? window;
 	const ctx = getMeasureContext();
-	const fallbackFamily = getComputedStyle(container).fontFamily || "sans-serif";
-	const fragment = document.createDocumentFragment();
+	const fallbackFamily = win.getComputedStyle(container).fontFamily || "sans-serif";
+	const fragment = doc.createDocumentFragment();
 
 	for (const item of textContent.items) {
 		if (!item.str) {
 			if (item.hasEOL) {
-				const br = document.createElement("br");
+				const br = doc.createElement("br");
 				br.setAttribute("role", "presentation");
 				fragment.appendChild(br);
 			}
@@ -102,7 +120,7 @@ function applyManualTextLayer(
 		const baselineX = tx[4] ?? 0;
 		const baselineY = tx[5] ?? 0;
 
-		const span = document.createElement("span");
+		const span = doc.createElement("span");
 		span.textContent = item.str;
 		span.className = "pnx-text-span";
 		span.style.left = `${baselineX}px`;
@@ -140,7 +158,7 @@ function applyManualTextLayer(
 		fragment.appendChild(span);
 
 		if (item.hasEOL) {
-			const br = document.createElement("br");
+			const br = doc.createElement("br");
 			br.setAttribute("role", "presentation");
 			fragment.appendChild(br);
 		}

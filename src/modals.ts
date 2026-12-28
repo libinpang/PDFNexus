@@ -258,3 +258,42 @@ export class AnnotationCommentModal extends Modal {
 		this.contentEl.empty();
 	}
 }
+
+export class ConfirmModal extends Modal {
+	constructor(
+		app: App,
+		private readonly title: string,
+		private readonly message: string,
+		private readonly confirmLabel: string,
+		private readonly isWarning: boolean,
+		private readonly onConfirm: () => void,
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("pnx-modal");
+
+		contentEl.createEl("h2", { text: this.title });
+		contentEl.createEl("p", { text: this.message, cls: "pnx-modal-message" });
+
+		const buttonRow = contentEl.createDiv({ cls: "pnx-modal-actions" });
+		const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+
+		const confirmBtn = buttonRow.createEl("button", {
+			text: this.confirmLabel,
+			cls: this.isWarning ? "mod-warning" : "mod-cta",
+		});
+		confirmBtn.addEventListener("click", () => {
+			this.onConfirm();
+			this.close();
+		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}

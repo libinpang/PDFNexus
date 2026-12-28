@@ -125,8 +125,16 @@ export interface PdfJsTextLayerInstance {
 	cancel?(): void;
 }
 
+export interface PdfJsGetDocumentParams {
+	data: ArrayBuffer | Uint8Array;
+	useSystemFonts?: boolean;
+	disableFontFace?: boolean;
+	ownerDocument?: Document;
+	isEvalSupported?: boolean;
+}
+
 export interface PdfJsLib {
-	getDocument(src: { data: ArrayBuffer | Uint8Array }): PdfJsLoadingTask;
+	getDocument(src: PdfJsGetDocumentParams): PdfJsLoadingTask;
 	Util?: {
 		transform(m1: number[], m2: number[]): number[];
 	};
