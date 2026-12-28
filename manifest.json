@@ -1,10 +1,10 @@
 {
-	"id": "pdf-nexus",
-	"name": "PDFNexus",
-	"version": "1.0.0",
-	"minAppVersion": "1.5.0",
-	"description": "Read, highlight, annotate, and capture PDF excerpts with bidirectional links to vault notes and frontmatter properties.",
-	"author": "libinpang",
-	"authorUrl": "https://github.com/libinpang",
-	"isDesktopOnly": false
+  "id": "pdf-nexus",
+  "name": "PDFNexus",
+  "version": "1.0.1",
+  "minAppVersion": "1.5.0",
+  "description": "Read, highlight, annotate, and capture PDF excerpts with bidirectional links to vault notes and frontmatter properties.",
+  "author": "libinpang",
+  "authorUrl": "https://github.com/libinpang",
+  "isDesktopOnly": false
 }
