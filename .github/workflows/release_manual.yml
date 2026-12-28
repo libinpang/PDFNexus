@@ -12,6 +12,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: bump-version-${{ github.ref }}
@@ -55,8 +57,28 @@ jobs:
           git add manifest.json package.json package-lock.json versions.json main.js
           git commit -m "Release $RELEASE_VERSION"
           git tag -a "$RELEASE_VERSION" -m "Release $RELEASE_VERSION"
+      - name: Detect whether PAT secret is configured
+        id: token_check
+        env:
+          HAS_PAT: ${{ secrets.PAT != '' }}
+        run: echo "has_pat=$HAS_PAT" >> "$GITHUB_OUTPUT"
       - name: Push commit and tag together
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           RELEASE_BRANCH: ${{ github.ref_name }}
         run: git push --atomic origin "HEAD:refs/heads/$RELEASE_BRANCH" "refs/tags/$RELEASE_VERSION"
+      - name: Attest release assets (when no PAT triggers release.yml)
+        if: steps.token_check.outputs.has_pat != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
+      - name: Publish release (when no PAT triggers release.yml)
+        if: steps.token_check.outputs.has_pat != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$RELEASE_VERSION" main.js manifest.json styles.css --verify-tag --title "$RELEASE_VERSION" --generate-notes --notes-file RELEASE_NOTES.md
