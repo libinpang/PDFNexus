@@ -1,4 +1,4 @@
-name: Release Obsidian plugin
+name: Release Obsidian Plugin
 
 on:
   push:
@@ -7,33 +7,40 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-
-      - name: Use Node.js 20
-        uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
           cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build plugin
-        run: npm run build
-
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+      - name: Validate release metadata and versions
+        run: node scripts/validate-release.cjs
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Check source
+        run: npm run check
+      - name: Build and verify reproducibility
+        run: |
+          npm run build
+          npm run verify-build
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          files: |
+          subject-path: |
             main.js
             manifest.json
             styles.css
-          generate_release_notes: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$RELEASE_TAG" main.js manifest.json styles.css --verify-tag --title "$RELEASE_TAG" --generate-notes --notes-file RELEASE_NOTES.md

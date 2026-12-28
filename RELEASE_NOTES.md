@@ -1,0 +1,9 @@
+- Built-in PDF reader powered by Obsidian's `loadPdfJs()` engine with lazy-loaded continuous scrolling, zoom/fit-to-width, and offscreen double-buffered rendering.
+- Isolated canvas glyph rendering (`disableFontFace: true`) to prevent cross-PDF font collisions and blank text in popped-out windows.
+- Highlights, underlines, comments, and 2.5× PNG area image excerpts with seam-free single-opacity multi-line rendering across light and dark PDFs.
+- Compact top-right floating PDF search (`Cmd/Ctrl+F`) with in-page match highlighting and centered jump scrolling.
+- Linked notes using the configurable `related pdf` frontmatter wikilink property (blank body on creation) with native Obsidian folder autocomplete.
+- Bidirectional jump links between PDF annotations and Markdown note callouts (`obsidian://pdf-nexus?...` and `^pnx-xxxxxxxx`), plus native `[[file.pdf#page=N|p.N]]` page links.
+- Auto-sync toggle, manual sync to any chosen note, and toggleable multi-select mode with batch sync, recolor, link copy, and confirmed delete.
+- Full popout window support for rendering, selection, drag cropping, search highlights, and annotation popovers.
+- Cross-platform (`isDesktopOnly: false`) with typed lint checks, version validation, reproducible builds, and GitHub Actions release automation.
