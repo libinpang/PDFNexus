@@ -4,6 +4,14 @@ export type HighlightColorKey = "yellow" | "green" | "blue" | "purple" | "red";
 
 export type ReaderTool = "select" | "highlight" | "underline" | "area";
 
+export type AssetsLocationMode =
+	| "folder"
+	| "pdf-folder"
+	| "pdf-subfolder"
+	| "note-folder"
+	| "note-subfolder"
+	| "obsidian";
+
 export interface NormalizedRect {
 	x: number;
 	y: number;
@@ -44,7 +52,9 @@ export interface PDFNexusSettings {
 	sourceProperty: string;
 	noteFolder: string;
 	noteTemplateHeading: string;
+	assetsLocationMode: AssetsLocationMode;
 	assetsFolder: string;
+	assetsSubfolder: string;
 	autoSyncNewAnnotations: boolean;
 	autoOpenPdfInNexus: boolean;
 	defaultHighlightColor: HighlightColorKey;

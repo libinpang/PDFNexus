@@ -1,3 +1,9 @@
-- Support short wikilinks (e.g. `[[pang2024.pdf]]` and `[[pang2024]]`), unquoted YAML wikilinks (nested arrays), aliases/subpaths, and YAML list items in the `related pdf` frontmatter property.
-- Read Obsidian's parsed `frontmatterLinks` alongside `frontmatter` for consistent note-PDF discovery in both the Linked Notes sidebar and the note file menu.
-- Reuse unified PDF link resolution helpers across `noteSync.ts` and `main.ts` with case-insensitive filename fallback.
+- Add flexible image excerpt save location options in **Settings → Image excerpts location**:
+  - **Specified folder** (default `PDFNexus Assets`, backward compatible with existing configs).
+  - **Same folder as current PDF**.
+  - **Subfolder under current PDF's folder** (default `assets`, supports nested paths like `assets/images`).
+  - **Same folder as linked note** (falls back to the PDF's folder if no note is linked).
+  - **Subfolder under linked note's folder** (default `assets`, falls back to the PDF's folder if no note is linked).
+  - **Follow Obsidian's attachment folder** (uses `fileManager.getAvailablePathForAttachment`, with fallback on Obsidian < 1.5.7).
+- Add an inline **Attachment subfolder name** setting with live example path preview and safe path normalization (filters `.`/`..` segments and extra slashes).
+- Validate persisted `assetsLocationMode` on load and reuse the active linked note lookup during area screenshot capture.

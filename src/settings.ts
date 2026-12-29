@@ -1,8 +1,9 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
-import { HIGHLIGHT_COLORS } from "./constants";
+import { ASSETS_LOCATION_OPTIONS, HIGHLIGHT_COLORS } from "./constants";
 import { FolderSuggest } from "./folderSuggest";
 import type PDFNexusPlugin from "./main";
-import type { HighlightColorKey } from "./types";
+import { normalizeSubfolderPath } from "./noteSync";
+import type { AssetsLocationMode, HighlightColorKey } from "./types";
 
 export class PDFNexusSettingTab extends PluginSettingTab {
 	constructor(
@@ -68,24 +69,76 @@ export class PDFNexusSettingTab extends PluginSettingTab {
 					}),
 			);
 
-		new Setting(containerEl)
-			.setName("Image excerpts folder")
-			.setDesc("Folder where captured PDF area screenshots are saved.")
-			.addText((text) => {
-				new FolderSuggest(this.app, text.inputEl, (folderPath) => {
-					void this.plugin.store.updateSettings({
-						assetsFolder: folderPath.trim() || "PDFNexus Assets",
-					});
-				});
-				text
-					.setPlaceholder("PDFNexus Assets")
-					.setValue(this.plugin.store.settings.assetsFolder)
-					.onChange(async (value) => {
-						await this.plugin.store.updateSettings({
-							assetsFolder: value.trim() || "PDFNexus Assets",
+		const getLocationDesc = (mode: AssetsLocationMode): string =>
+			ASSETS_LOCATION_OPTIONS.find((opt) => opt.key === mode)?.description ??
+			"Where captured PDF area screenshots are saved.";
+
+		const locationSetting = new Setting(containerEl)
+			.setName("Image excerpts location")
+			.setDesc(getLocationDesc(this.plugin.store.settings.assetsLocationMode));
+
+		const assetsDetailContainer = containerEl.createDiv();
+
+		const renderAssetsDetail = (mode: AssetsLocationMode): void => {
+			assetsDetailContainer.empty();
+			if (mode === "folder") {
+				new Setting(assetsDetailContainer)
+					.setName("Image excerpts folder")
+					.setDesc("Folder where captured PDF area screenshots are saved.")
+					.addText((text) => {
+						new FolderSuggest(this.app, text.inputEl, (folderPath) => {
+							void this.plugin.store.updateSettings({
+								assetsFolder: folderPath.trim() || "PDFNexus Assets",
+							});
 						});
+						text
+							.setPlaceholder("PDFNexus Assets")
+							.setValue(this.plugin.store.settings.assetsFolder)
+							.onChange(async (value) => {
+								await this.plugin.store.updateSettings({
+									assetsFolder: value.trim() || "PDFNexus Assets",
+								});
+							});
 					});
+			} else if (mode === "pdf-subfolder" || mode === "note-subfolder") {
+				const baseLabel = mode === "pdf-subfolder" ? "PDF's folder" : "linked note's folder";
+				const exampleRoot = mode === "pdf-subfolder" ? "Papers" : "Notes";
+				const formatSubDesc = (raw: string): string => {
+					const cleaned = normalizeSubfolderPath(raw) || "assets";
+					return `Subfolder created inside the ${baseLabel} (e.g. ${exampleRoot}/${cleaned}/excerpt.png). Nested paths like assets/images are supported.`;
+				};
+				const subSetting = new Setting(assetsDetailContainer)
+					.setName("Attachment subfolder name")
+					.setDesc(formatSubDesc(this.plugin.store.settings.assetsSubfolder))
+					.addText((text) =>
+						text
+							.setPlaceholder("assets")
+							.setValue(this.plugin.store.settings.assetsSubfolder)
+							.onChange(async (value) => {
+								const cleaned = normalizeSubfolderPath(value) || "assets";
+								subSetting.setDesc(formatSubDesc(cleaned));
+								await this.plugin.store.updateSettings({
+									assetsSubfolder: cleaned,
+								});
+							}),
+					);
+			}
+		};
+
+		locationSetting.addDropdown((dropdown) => {
+			for (const opt of ASSETS_LOCATION_OPTIONS) {
+				dropdown.addOption(opt.key, opt.label);
+			}
+			dropdown.setValue(this.plugin.store.settings.assetsLocationMode);
+			dropdown.onChange(async (value) => {
+				const mode = value as AssetsLocationMode;
+				await this.plugin.store.updateSettings({ assetsLocationMode: mode });
+				locationSetting.setDesc(getLocationDesc(mode));
+				renderAssetsDetail(mode);
 			});
+		});
+
+		renderAssetsDetail(this.plugin.store.settings.assetsLocationMode);
 
 		new Setting(containerEl)
 			.setName("Include native PDF page link")

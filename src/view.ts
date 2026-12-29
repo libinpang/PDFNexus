@@ -1628,13 +1628,15 @@ export class PDFNexusView extends ItemView {
 				rects: [rect],
 			});
 			createdId = tempAnn.id;
+			const activeNote = this.getActiveLinkedNote();
 			const imgFile = await saveAnnotationImage(
 				this.app,
 				this.currentFile,
 				pageNumber,
 				tempAnn.id,
 				pngData,
-				this.store.settings.assetsFolder,
+				this.store.settings,
+				activeNote,
 			);
 			tempAnn.imagePath = normalizePath(imgFile.path);
 			this.store.scheduleSave();
@@ -1642,7 +1644,7 @@ export class PDFNexusView extends ItemView {
 			this.renderSidebarAnnotations();
 			this.refreshAllOverlays();
 
-			if (this.store.settings.autoSyncNewAnnotations && this.getActiveLinkedNote()) {
+			if (this.store.settings.autoSyncNewAnnotations && activeNote) {
 				await this.syncAnnotation(tempAnn, true);
 			} else {
 				new Notice(`Image excerpt saved (${imgFile.name}).`);

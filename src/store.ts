@@ -1,8 +1,13 @@
 import { normalizePath } from "obsidian";
-import { DEFAULT_SETTINGS, generateShortId } from "./constants";
+import {
+	ASSETS_LOCATION_OPTIONS,
+	DEFAULT_SETTINGS,
+	generateShortId,
+} from "./constants";
 import type {
 	AnnotationKind,
 	AnnotationNoteLink,
+	AssetsLocationMode,
 	HighlightColorKey,
 	NormalizedRect,
 	PDFNexusSettings,
@@ -32,11 +37,18 @@ export class PDFNexusStore {
 		const raw = await this.host.loadData();
 		if (raw && typeof raw === "object") {
 			const record = raw as Partial<PersistedData>;
+			const mergedSettings: PDFNexusSettings = {
+				...DEFAULT_SETTINGS,
+				...(record.settings ?? {}),
+			};
+			const validModes = new Set<AssetsLocationMode>(
+				ASSETS_LOCATION_OPTIONS.map((opt) => opt.key),
+			);
+			if (!validModes.has(mergedSettings.assetsLocationMode)) {
+				mergedSettings.assetsLocationMode = DEFAULT_SETTINGS.assetsLocationMode;
+			}
 			this.data = {
-				settings: {
-					...DEFAULT_SETTINGS,
-					...(record.settings ?? {}),
-				},
+				settings: mergedSettings,
 				documents: this.normalizeDocuments(record.documents),
 			};
 		}

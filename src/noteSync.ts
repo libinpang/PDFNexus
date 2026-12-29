@@ -327,17 +327,80 @@ export async function createLinkedNote(
 	return file;
 }
 
+export function normalizeSubfolderPath(raw: string): string {
+	const cleaned = raw
+		.trim()
+		.replace(/\\/g, "/")
+		.replace(/^\.\/+/, "")
+		.replace(/^\/+|\/+$/g, "");
+	const segments = cleaned
+		.split("/")
+		.map((seg) => seg.trim())
+		.filter((seg) => seg && seg !== "." && seg !== "..");
+	return segments.join("/");
+}
+
+function getParentFolderPath(file: TFile | null | undefined): string {
+	const parentPath = file?.parent?.path ?? "";
+	return !parentPath || parentPath === "/" ? "" : normalizePath(parentPath);
+}
+
+export function resolveAssetsFolder(
+	pdfFile: TFile,
+	settings: PDFNexusSettings,
+	linkedNoteFile?: TFile | null,
+): string {
+	const subfolder = normalizeSubfolderPath(settings.assetsSubfolder) || "assets";
+	switch (settings.assetsLocationMode) {
+		case "pdf-folder":
+			return getParentFolderPath(pdfFile);
+		case "pdf-subfolder": {
+			const parent = getParentFolderPath(pdfFile);
+			return parent ? normalizePath(`${parent}/${subfolder}`) : subfolder;
+		}
+		case "note-folder":
+			return getParentFolderPath(linkedNoteFile ?? pdfFile);
+		case "note-subfolder": {
+			const parent = getParentFolderPath(linkedNoteFile ?? pdfFile);
+			return parent ? normalizePath(`${parent}/${subfolder}`) : subfolder;
+		}
+		case "folder":
+		case "obsidian":
+		default:
+			return settings.assetsFolder.trim() || "PDFNexus Assets";
+	}
+}
+
 export async function saveAnnotationImage(
 	app: App,
 	pdfFile: TFile,
 	page: number,
 	annotationId: string,
 	pngData: ArrayBuffer,
-	assetsFolder: string,
+	settings: PDFNexusSettings,
+	linkedNoteFile?: TFile | null,
 ): Promise<TFile> {
-	const folder = await ensureFolderExists(app, assetsFolder);
 	const base = sanitizeFileName(pdfFile.basename).slice(0, 40) || "pdf";
 	const fileName = `${base}-p${page}-${annotationId}.png`;
+
+	if (
+		settings.assetsLocationMode === "obsidian" &&
+		typeof app.fileManager.getAvailablePathForAttachment === "function"
+	) {
+		const sourcePath = linkedNoteFile?.path ?? pdfFile.path;
+		const targetPath = normalizePath(
+			await app.fileManager.getAvailablePathForAttachment(fileName, sourcePath),
+		);
+		const existing = app.vault.getAbstractFileByPath(targetPath);
+		if (existing instanceof TFile) {
+			await app.vault.modifyBinary(existing, pngData);
+			return existing;
+		}
+		return await app.vault.createBinary(targetPath, pngData);
+	}
+
+	const assetsFolder = resolveAssetsFolder(pdfFile, settings, linkedNoteFile);
+	const folder = await ensureFolderExists(app, assetsFolder);
 	const targetPath = normalizePath(folder ? `${folder}/${fileName}` : fileName);
 	const existing = app.vault.getAbstractFileByPath(targetPath);
 	if (existing instanceof TFile) {

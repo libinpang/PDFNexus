@@ -1,4 +1,51 @@
-import type { HighlightColorOption, PDFNexusSettings } from "./types";
+import type {
+	AssetsLocationMode,
+	HighlightColorOption,
+	PDFNexusSettings,
+} from "./types";
+
+export interface AssetsLocationOption {
+	key: AssetsLocationMode;
+	label: string;
+	description: string;
+}
+
+export const ASSETS_LOCATION_OPTIONS: AssetsLocationOption[] = [
+	{
+		key: "folder",
+		label: "Specified folder",
+		description: "Save all captured screenshots in a single vault folder.",
+	},
+	{
+		key: "pdf-folder",
+		label: "Same folder as current PDF",
+		description: "Save screenshots alongside the current PDF file.",
+	},
+	{
+		key: "pdf-subfolder",
+		label: "Subfolder under current PDF's folder",
+		description:
+			"Save screenshots inside a subfolder of the current PDF's folder.",
+	},
+	{
+		key: "note-folder",
+		label: "Same folder as linked note",
+		description:
+			"Save screenshots alongside the active linked note (falls back to the PDF's folder if no note is linked).",
+	},
+	{
+		key: "note-subfolder",
+		label: "Subfolder under linked note's folder",
+		description:
+			"Save screenshots inside a subfolder of the active linked note's folder (falls back to the PDF's folder if no note is linked).",
+	},
+	{
+		key: "obsidian",
+		label: "Follow Obsidian's attachment folder",
+		description:
+			"Use Obsidian's Files & links attachment location setting (falls back to the specified folder on Obsidian < 1.5.7).",
+	},
+];
 
 export const VIEW_TYPE_PDF_NEXUS = "pdf-nexus-view";
 export const PROTOCOL_ACTION = "pdf-nexus";
@@ -8,7 +55,9 @@ export const DEFAULT_SETTINGS: PDFNexusSettings = {
 	sourceProperty: "related pdf",
 	noteFolder: "",
 	noteTemplateHeading: "",
+	assetsLocationMode: "folder",
 	assetsFolder: "PDFNexus Assets",
+	assetsSubfolder: "assets",
 	autoSyncNewAnnotations: true,
 	autoOpenPdfInNexus: false,
 	defaultHighlightColor: "yellow",
