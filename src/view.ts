@@ -30,13 +30,20 @@ import {
 import {
 	SearchHit,
 	extractPdfFingerprint,
+	extractTextInRects,
 	getPdfJs,
 	loadPdfDocument,
 	renderAreaSnapshotToPng,
 	renderTextLayerOverlay,
 	searchPdfPages,
 } from "./pdfEngine";
-import { exportAnnotationsToVaultPdf } from "./pdfExport";
+import {
+	EmbeddedPdfNexusAnnotation,
+	exportAnnotationsToVaultPdf,
+	inspectAndStripEmbeddedPdfNexusAnnotations,
+	removeEmbeddedPdfNexusAnnotations,
+	updateEmbeddedPdfNexusAnnotations,
+} from "./pdfExport";
 import type { PDFNexusStore } from "./store";
 import type {
 	AnnotationKind,
@@ -130,6 +137,9 @@ export class PDFNexusView extends ItemView {
 	private pendingOpenPage: number | null = null;
 	private pendingAnnotationId: string | null = null;
 	private loadToken = 0;
+	private embeddedPdfNexusIds: Set<string> = new Set();
+	private strippedEmbeddedForDisplay = false;
+	private pdfWriteChain: Promise<void> = Promise.resolve();
 
 	// UI elements
 	private toolbarEl!: HTMLElement;
@@ -468,7 +478,11 @@ export class PDFNexusView extends ItemView {
 
 		this.makeIconButton(right, "external-link", "Open in Obsidian PDF viewer", () => {
 			if (this.currentFile) {
-				void this.openInNativePdf(this.currentFile, this.currentPage);
+				const targetFile = this.currentFile;
+				const targetPage = this.currentPage;
+				void this.pdfWriteChain.then(() =>
+					this.openInNativePdf(targetFile, targetPage),
+				);
 			}
 		});
 
@@ -915,7 +929,18 @@ export class PDFNexusView extends ItemView {
 		try {
 			this.pdfJs = await getPdfJs();
 			const ownerDoc = this.getDoc();
-			const doc = await loadPdfDocument(this.app, file, ownerDoc);
+			const rawBytes = await this.app.vault.readBinary(file);
+			if (token !== this.loadToken) return;
+
+			const inspected = await inspectAndStripEmbeddedPdfNexusAnnotations(rawBytes);
+			if (token !== this.loadToken) return;
+
+			const doc = await loadPdfDocument(
+				this.app,
+				file,
+				ownerDoc,
+				inspected.strippedBytes ?? rawBytes,
+			);
 			if (token !== this.loadToken) {
 				await doc.destroy();
 				return;
@@ -932,6 +957,22 @@ export class PDFNexusView extends ItemView {
 				if (docRecord?.lastZoom) {
 					this.zoom = docRecord.lastZoom;
 					this.zoomLabelEl.setText(`${Math.round(this.zoom * 100)}%`);
+				}
+			}
+			this.embeddedPdfNexusIds = new Set(
+				inspected.embeddedAnnotations.map((ann) => ann.id),
+			);
+			this.strippedEmbeddedForDisplay = Boolean(inspected.strippedBytes);
+			if (inspected.embeddedAnnotations.length > 0) {
+				await this.hydrateMissingEmbeddedAnnotations(
+					file.path,
+					fp,
+					doc,
+					inspected.embeddedAnnotations,
+				);
+				if (token !== this.loadToken) {
+					await doc.destroy();
+					return;
 				}
 			}
 			await reconcileDocumentNoteLinks(this.app, this.store, file.path, fp);
@@ -984,6 +1025,8 @@ export class PDFNexusView extends ItemView {
 		this.pageSlots = [];
 		this.renderedOwnerDoc = null;
 		this.currentFingerprint = undefined;
+		this.embeddedPdfNexusIds.clear();
+		this.strippedEmbeddedForDisplay = false;
 		if (this.pdfDoc) {
 			const old = this.pdfDoc;
 			this.pdfDoc = null;
@@ -993,6 +1036,122 @@ export class PDFNexusView extends ItemView {
 				// Ignore PDF.js teardown errors on closed views.
 			}
 		}
+	}
+
+	private async hydrateMissingEmbeddedAnnotations(
+		pdfPath: string,
+		fingerprint: string | undefined,
+		doc: PdfJsDocumentProxy,
+		embedded: EmbeddedPdfNexusAnnotation[],
+	): Promise<void> {
+		const missing = embedded.filter(
+			(ann) => !this.store.getAnnotation(pdfPath, ann.id, fingerprint),
+		);
+		if (missing.length === 0) return;
+
+		for (const ann of missing) {
+			let text = "";
+			if (
+				(ann.kind === "highlight" || ann.kind === "underline") &&
+				this.pdfJs &&
+				ann.page >= 1 &&
+				ann.page <= doc.numPages
+			) {
+				try {
+					const page = await doc.getPage(ann.page);
+					text = await extractTextInRects(this.pdfJs, page, ann.rects);
+				} catch {
+					// Fallback to empty text if extraction fails
+				}
+			}
+			this.store.importEmbeddedAnnotation({
+				id: ann.id,
+				pdfPath,
+				fingerprint,
+				page: ann.page,
+				kind: ann.kind,
+				color: ann.color,
+				text,
+				comment: ann.comment,
+				rects: ann.rects,
+				createdAt: ann.createdAt,
+				updatedAt: ann.updatedAt,
+			});
+		}
+	}
+
+	private syncDeletedEmbeddedAnnotations(ids: string[]): void {
+		const file = this.currentFile;
+		if (!file) return;
+		const targets = ids.filter((id) => this.embeddedPdfNexusIds.has(id));
+		if (targets.length === 0) return;
+
+		const fp = this.currentFingerprint;
+		const needsReload = !this.strippedEmbeddedForDisplay;
+		for (const id of targets) {
+			this.embeddedPdfNexusIds.delete(id);
+		}
+
+		this.pdfWriteChain = this.pdfWriteChain.then(async () => {
+			try {
+				const result = await removeEmbeddedPdfNexusAnnotations(
+					this.app,
+					file,
+					targets,
+					fp,
+				);
+				if (
+					result.modified &&
+					needsReload &&
+					this.currentFile?.path === file.path
+				) {
+					await this.loadPdfFile(file, this.currentPage, undefined, true);
+				}
+			} catch (error) {
+				for (const id of targets) {
+					if (this.currentFile?.path === file.path) {
+						this.embeddedPdfNexusIds.add(id);
+					}
+				}
+				console.error("PDFNexus failed to remove embedded PDF annotation:", error);
+				new Notice(
+					"Removed from PDFNexus, but could not remove the embedded annotation from the PDF file.",
+				);
+			}
+		});
+	}
+
+	private syncUpdatedEmbeddedAnnotations(annotations: PdfAnnotation[]): void {
+		const file = this.currentFile;
+		if (!file) return;
+		const targets = annotations.filter((ann) => this.embeddedPdfNexusIds.has(ann.id));
+		if (targets.length === 0) return;
+
+		const fp = this.currentFingerprint;
+		const needsReload = !this.strippedEmbeddedForDisplay;
+
+		this.pdfWriteChain = this.pdfWriteChain.then(async () => {
+			try {
+				const result = await updateEmbeddedPdfNexusAnnotations(
+					this.app,
+					file,
+					targets,
+					fp,
+				);
+				if (
+					result.modified &&
+					needsReload &&
+					this.currentFile?.path === file.path
+				) {
+					await this.loadPdfFile(file, this.currentPage, undefined, true);
+				}
+			} catch (error) {
+				console.error("PDFNexus failed to update embedded PDF annotation:", error);
+				new Notice(
+					"Updated in PDFNexus, but could not update the embedded annotation inside the PDF file.",
+				);
+			}
+		});
 	}
 
 	private async buildPageSlots(): Promise<void> {
@@ -1763,12 +1922,15 @@ export class PDFNexusView extends ItemView {
 			dot.style.backgroundColor = opt.hex;
 			dot.addEventListener("click", () => {
 				if (!this.currentFile) return;
-				this.store.updateAnnotation(
+				const updated = this.store.updateAnnotation(
 					this.currentFile.path,
 					ann.id,
 					{ color: opt.key },
 					this.currentFingerprint,
 				);
+				if (updated) {
+					this.syncUpdatedEmbeddedAnnotations([updated]);
+				}
 				this.hidePopover();
 			});
 		}
@@ -1836,6 +1998,7 @@ export class PDFNexusView extends ItemView {
 				ann.id,
 				this.currentFingerprint,
 			);
+			this.syncDeletedEmbeddedAnnotations([ann.id]);
 			this.selectedAnnotationId = null;
 			new Notice("Annotation removed from PDFNexus.");
 		});
@@ -1931,8 +2094,11 @@ export class PDFNexusView extends ItemView {
 					},
 					this.currentFingerprint,
 				);
-				if (updated && result.syncNow) {
-					void this.syncAnnotation(updated, false);
+				if (updated) {
+					this.syncUpdatedEmbeddedAnnotations([updated]);
+					if (result.syncNow) {
+						void this.syncAnnotation(updated, false);
+					}
 				}
 			},
 		).open();
@@ -2100,6 +2266,7 @@ export class PDFNexusView extends ItemView {
 			void (async () => {
 				try {
 					new Notice("Writing annotations to PDF…");
+					await this.pdfWriteChain;
 					const exported = await exportAnnotationsToVaultPdf(
 						this.app,
 						pdf,
@@ -2501,6 +2668,16 @@ export class PDFNexusView extends ItemView {
 					this.currentFingerprint,
 				);
 				if (changed > 0) {
+					const updatedAnns = ids
+						.map((id) =>
+							this.store.getAnnotation(
+								this.currentFile!.path,
+								id,
+								this.currentFingerprint,
+							),
+						)
+						.filter((a): a is PdfAnnotation => Boolean(a));
+					this.syncUpdatedEmbeddedAnnotations(updatedAnns);
 					new Notice(`Updated color for ${changed} annotation(s).`);
 				}
 			});
@@ -2541,6 +2718,7 @@ export class PDFNexusView extends ItemView {
 						ids,
 						this.currentFingerprint,
 					);
+					this.syncDeletedEmbeddedAnnotations(ids);
 					this.selectedIds.clear();
 					this.lastSelectedAnchorId = null;
 					if (this.selectedAnnotationId && ids.includes(this.selectedAnnotationId)) {
@@ -2773,6 +2951,7 @@ export class PDFNexusView extends ItemView {
 								ann.id,
 								this.currentFingerprint,
 							);
+							this.syncDeletedEmbeddedAnnotations([ann.id]);
 							if (this.selectedAnnotationId === ann.id) {
 								this.selectedAnnotationId = null;
 							}

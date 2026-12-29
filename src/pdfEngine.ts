@@ -21,9 +21,14 @@ export async function loadPdfDocument(
 	app: App,
 	file: TFile,
 	ownerDocument?: Document,
+	preloadedData?: ArrayBuffer | Uint8Array,
 ): Promise<PdfJsDocumentProxy> {
 	const pdfjs = await getPdfJs();
-	const data = await app.vault.readBinary(file);
+	const data = preloadedData ?? (await app.vault.readBinary(file));
+	const bytes =
+		data instanceof Uint8Array
+			? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+			: new Uint8Array(data);
 	// Always disable @font-face injection (disableFontFace: true) so PDFNexus renders
 	// embedded fonts directly as isolated canvas glyph paths. This prevents:
 	// 1. Cross-PDF font-name collisions (e.g. g_d0_f1) with Obsidian's built-in PDF viewer
@@ -31,7 +36,7 @@ export async function loadPdfDocument(
 	// 2. Missing text in popped-out Obsidian windows where @font-face lives in main doc.
 	// Note: getTextContent() (selection/search/highlights) is unaffected.
 	const task = pdfjs.getDocument({
-		data: new Uint8Array(data),
+		data: bytes,
 		useSystemFonts: true,
 		disableFontFace: true,
 		ownerDocument: ownerDocument ?? document,
@@ -356,4 +361,67 @@ export async function searchPdfPages(
 		}
 	}
 	return hits;
+}
+
+/**
+ * Extracts text items whose bounding boxes overlap any of the provided
+ * normalized viewport rectangles. Used when hydrating embedded PDFNexus
+ * highlight/underline annotations from a PDF file.
+ */
+export async function extractTextInRects(
+	pdfjs: PdfJsLib,
+	page: PdfJsPageProxy,
+	rects: NormalizedRect[],
+): Promise<string> {
+	if (rects.length === 0) return "";
+	const viewport = page.getViewport({ scale: 1 });
+	const vpW = viewport.width || 1;
+	const vpH = viewport.height || 1;
+	const textContent = await page.getTextContent();
+	const utilTransform = pdfjs.Util?.transform
+		? (m1: number[], m2: number[]) => pdfjs.Util!.transform(m1, m2)
+		: multiplyTransform;
+
+	const chunks: string[] = [];
+	for (const item of textContent.items) {
+		if (!item.str) continue;
+		const tx = utilTransform(viewport.transform, item.transform);
+		const fontHeight = Math.hypot(tx[2] ?? 0, tx[3] ?? 0);
+		if (fontHeight <= 0.1) continue;
+
+		const styleInfo = textContent.styles[item.fontName];
+		const ascent = getSafeAscent(styleInfo?.ascent);
+		const itemX = (tx[4] ?? 0) / vpW;
+		const itemY = ((tx[5] ?? 0) - fontHeight * ascent) / vpH;
+		const itemW =
+			(item.width > 0 ? item.width : Math.abs(Math.hypot(tx[0] ?? 0, tx[1] ?? 0))) /
+			vpW;
+		const itemH = fontHeight / vpH;
+
+		const itemRight = itemX + itemW;
+		const itemBottom = itemY + itemH;
+		const itemCenterY = itemY + itemH * 0.5;
+
+		let matched = false;
+		for (const r of rects) {
+			const rRight = r.x + r.w;
+			const rBottom = r.y + r.h;
+			const overlapX = Math.min(itemRight, rRight) - Math.max(itemX, r.x);
+			const overlapY = Math.min(itemBottom, rBottom) - Math.max(itemY, r.y);
+			if (
+				overlapX > Math.min(itemW, r.w) * 0.15 &&
+				(overlapY > Math.min(itemH, r.h) * 0.25 ||
+					(itemCenterY >= r.y - 0.002 && itemCenterY <= rBottom + 0.002))
+			) {
+				matched = true;
+				break;
+			}
+		}
+
+		if (matched) {
+			chunks.push(item.str);
+		}
+	}
+
+	return chunks.join(" ").replace(/\s+/g, " ").trim();
 }

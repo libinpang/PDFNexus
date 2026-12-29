@@ -652,6 +652,50 @@ export class PDFNexusStore {
 		return annotation;
 	}
 
+	/**
+	 * Hydrates an embedded PDFNexus annotation discovered inside a PDF file
+	 * using its original ID if it is not already present in the shard.
+	 */
+	importEmbeddedAnnotation(params: {
+		id: string;
+		pdfPath: string;
+		fingerprint?: string;
+		page: number;
+		kind: AnnotationKind;
+		color: HighlightColorKey;
+		text: string;
+		comment?: string;
+		rects: NormalizedRect[];
+		createdAt?: number;
+		updatedAt?: number;
+	}): PdfAnnotation | undefined {
+		const { shardKey, doc } = this.ensureDocumentEntry(params.pdfPath, params.fingerprint);
+		if (doc.annotations.some((a) => a.id === params.id)) {
+			return undefined;
+		}
+		const now = Date.now();
+		const createdAt = params.createdAt ?? now;
+		const updatedAt = params.updatedAt ?? createdAt;
+		const annotation: PdfAnnotation = {
+			id: params.id,
+			pdfPath: doc.pdfPath,
+			page: params.page,
+			kind: params.kind,
+			color: params.color,
+			text: params.text.trim(),
+			comment: (params.comment ?? "").trim(),
+			rects: params.rects.map((r) => normalizeRect(r)),
+			createdAt,
+			updatedAt,
+			noteLinks: [],
+		};
+		doc.annotations.push(annotation);
+		this.annotationIndex.set(annotation.id, shardKey);
+		this.markShardDirty(shardKey);
+		this.emit();
+		return annotation;
+	}
+
 	setAnnotationImagePath(
 		pdfPath: string,
 		annotationId: string,

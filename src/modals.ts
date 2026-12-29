@@ -379,7 +379,7 @@ export class ExportPdfAnnotationsModal extends Modal {
 					text: "Overwrite notice:",
 				});
 				warn.createEl("div", {
-					text: "Previous PDFNexus annotations inside this PDF will be replaced idempotently; annotations created in other PDF apps are preserved. Because PDF.js renders embedded annotations on the page, overwriting may visually layer them beneath PDFNexus overlays.",
+					text: "Previous PDFNexus annotations inside this PDF will be replaced idempotently; annotations created in other PDF apps are preserved. Editing or deleting embedded PDFNexus annotations in PDFNexus will automatically keep them in sync inside this PDF.",
 				});
 			}
 			if (exportBtn) {
