@@ -55,7 +55,7 @@ export const DEFAULT_SETTINGS: PDFNexusSettings = {
 	sourceProperty: "related pdf",
 	noteFolder: "",
 	noteTemplateHeading: "",
-	assetsLocationMode: "folder",
+	assetsLocationMode: "pdf-subfolder",
 	assetsFolder: "PDFNexus Assets",
 	assetsSubfolder: "assets",
 	autoSyncNewAnnotations: true,

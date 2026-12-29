@@ -12,6 +12,7 @@ import {
 	AnnotationCommentModal,
 	ConfirmModal,
 	CreateLinkedNoteModal,
+	ExportPdfAnnotationsModal,
 	LinkExistingNoteModal,
 	PdfPickerModal,
 } from "./modals";
@@ -22,17 +23,20 @@ import {
 	linkNoteToPdfFrontmatter,
 	openLinkedNote,
 	openNoteAtAnnotation,
+	reconcileDocumentNoteLinks,
 	saveAnnotationImage,
 	syncAnnotationToNote,
 } from "./noteSync";
 import {
 	SearchHit,
+	extractPdfFingerprint,
 	getPdfJs,
 	loadPdfDocument,
 	renderAreaSnapshotToPng,
 	renderTextLayerOverlay,
 	searchPdfPages,
 } from "./pdfEngine";
+import { exportAnnotationsToVaultPdf } from "./pdfExport";
 import type { PDFNexusStore } from "./store";
 import type {
 	AnnotationKind,
@@ -92,6 +96,7 @@ function mergeLineRects(rects: NormalizedRect[]): NormalizedRect[] {
 
 export class PDFNexusView extends ItemView {
 	private currentFile: TFile | null = null;
+	private currentFingerprint: string | undefined = undefined;
 	private pdfJs: PdfJsLib | null = null;
 	private pdfDoc: PdfJsDocumentProxy | null = null;
 	private renderedOwnerDoc: Document | null = null;
@@ -456,6 +461,10 @@ export class PDFNexusView extends ItemView {
 			);
 		});
 		this.updateAutoSyncButton();
+
+		this.makeIconButton(right, "download", "Export annotations to PDF", () => {
+			this.openExportPdfModal();
+		});
 
 		this.makeIconButton(right, "external-link", "Open in Obsidian PDF viewer", () => {
 			if (this.currentFile) {
@@ -881,6 +890,7 @@ export class PDFNexusView extends ItemView {
 
 		await this.teardownPdf();
 		this.currentFile = file;
+		this.currentFingerprint = undefined;
 		this.multiSelectMode = false;
 		this.selectedIds.clear();
 		this.lastSelectedAnchorId = null;
@@ -888,7 +898,7 @@ export class PDFNexusView extends ItemView {
 		this.renderFilterRow();
 		this.updateHeaderTitle();
 
-		const docRecord = this.store.getDocument(file.path);
+		let docRecord = this.store.getDocument(file.path);
 		if (docRecord?.lastZoom) {
 			this.zoom = docRecord.lastZoom;
 		} else {
@@ -906,6 +916,25 @@ export class PDFNexusView extends ItemView {
 			this.pdfJs = await getPdfJs();
 			const ownerDoc = this.getDoc();
 			const doc = await loadPdfDocument(this.app, file, ownerDoc);
+			if (token !== this.loadToken) {
+				await doc.destroy();
+				return;
+			}
+			const fp = extractPdfFingerprint(doc);
+			this.currentFingerprint = fp;
+			if (fp) {
+				const bound = await this.store.bindDocumentFingerprint(file.path, fp);
+				if (token !== this.loadToken) {
+					await doc.destroy();
+					return;
+				}
+				docRecord = bound ?? this.store.getDocument(file.path, fp);
+				if (docRecord?.lastZoom) {
+					this.zoom = docRecord.lastZoom;
+					this.zoomLabelEl.setText(`${Math.round(this.zoom * 100)}%`);
+				}
+			}
+			await reconcileDocumentNoteLinks(this.app, this.store, file.path, fp);
 			if (token !== this.loadToken) {
 				await doc.destroy();
 				return;
@@ -954,6 +983,7 @@ export class PDFNexusView extends ItemView {
 		}
 		this.pageSlots = [];
 		this.renderedOwnerDoc = null;
+		this.currentFingerprint = undefined;
 		if (this.pdfDoc) {
 			const old = this.pdfDoc;
 			this.pdfDoc = null;
@@ -1169,7 +1199,11 @@ export class PDFNexusView extends ItemView {
 		this.zoom = clamped;
 		this.zoomLabelEl.setText(`${Math.round(this.zoom * 100)}%`);
 		if (this.currentFile) {
-			this.store.setDocumentState(this.currentFile.path, { lastZoom: this.zoom });
+			this.store.setDocumentState(
+				this.currentFile.path,
+				{ lastZoom: this.zoom },
+				this.currentFingerprint,
+			);
 		}
 
 		for (const slot of this.pageSlots) {
@@ -1210,13 +1244,21 @@ export class PDFNexusView extends ItemView {
 			void this.renderPage(slot);
 		}
 		if (persist && this.currentFile) {
-			this.store.setDocumentState(this.currentFile.path, { lastOpenedPage: clamped });
+			this.store.setDocumentState(
+				this.currentFile.path,
+				{ lastOpenedPage: clamped },
+				this.currentFingerprint,
+			);
 		}
 	}
 
 	focusAnnotation(annotationId: string): void {
 		if (!this.currentFile) return;
-		const ann = this.store.getAnnotation(this.currentFile.path, annotationId);
+		const ann = this.store.getAnnotation(
+			this.currentFile.path,
+			annotationId,
+			this.currentFingerprint,
+		);
 		if (!ann) return;
 
 		this.selectedAnnotationId = ann.id;
@@ -1262,7 +1304,11 @@ export class PDFNexusView extends ItemView {
 			this.currentPage = best;
 			this.pageInputEl.value = String(best);
 			if (this.currentFile) {
-				this.store.setDocumentState(this.currentFile.path, { lastOpenedPage: best });
+				this.store.setDocumentState(
+					this.currentFile.path,
+					{ lastOpenedPage: best },
+					this.currentFingerprint,
+				);
 			}
 		}
 	}
@@ -1270,7 +1316,11 @@ export class PDFNexusView extends ItemView {
 	private renderPageOverlays(slot: PageSlot): void {
 		slot.overlayLayerEl.empty();
 		if (!this.currentFile) return;
-		const anns = this.store.getAnnotationsForPage(this.currentFile.path, slot.pageNumber);
+		const anns = this.store.getAnnotationsForPage(
+			this.currentFile.path,
+			slot.pageNumber,
+			this.currentFingerprint,
+		);
 
 		for (const ann of anns) {
 			const colorInfo = COLOR_MAP[ann.color];
@@ -1578,6 +1628,7 @@ export class PDFNexusView extends ItemView {
 				(result) => {
 					const ann = this.store.addAnnotation({
 						pdfPath: this.currentFile!.path,
+						fingerprint: this.currentFingerprint,
 						page,
 						kind,
 						color: result.color,
@@ -1596,6 +1647,7 @@ export class PDFNexusView extends ItemView {
 
 		const ann = this.store.addAnnotation({
 			pdfPath: this.currentFile.path,
+			fingerprint: this.currentFingerprint,
 			page,
 			kind,
 			color,
@@ -1620,6 +1672,7 @@ export class PDFNexusView extends ItemView {
 			const pngData = await renderAreaSnapshotToPng(page, rect, 2.5);
 			const tempAnn = this.store.addAnnotation({
 				pdfPath: this.currentFile.path,
+				fingerprint: this.currentFingerprint,
 				page: pageNumber,
 				kind: "area",
 				color: this.activeColor,
@@ -1638,8 +1691,12 @@ export class PDFNexusView extends ItemView {
 				this.store.settings,
 				activeNote,
 			);
-			tempAnn.imagePath = normalizePath(imgFile.path);
-			this.store.scheduleSave();
+			this.store.setAnnotationImagePath(
+				this.currentFile.path,
+				tempAnn.id,
+				imgFile.path,
+				this.currentFingerprint,
+			);
 			this.selectedAnnotationId = tempAnn.id;
 			this.renderSidebarAnnotations();
 			this.refreshAllOverlays();
@@ -1651,7 +1708,11 @@ export class PDFNexusView extends ItemView {
 			}
 		} catch (error) {
 			if (createdId && this.currentFile) {
-				this.store.deleteAnnotation(this.currentFile.path, createdId);
+				this.store.deleteAnnotation(
+					this.currentFile.path,
+					createdId,
+					this.currentFingerprint,
+				);
 			}
 			console.error("PDFNexus failed to capture area:", error);
 			new Notice("Failed to capture PDF image excerpt.");
@@ -1702,7 +1763,12 @@ export class PDFNexusView extends ItemView {
 			dot.style.backgroundColor = opt.hex;
 			dot.addEventListener("click", () => {
 				if (!this.currentFile) return;
-				this.store.updateAnnotation(this.currentFile.path, ann.id, { color: opt.key });
+				this.store.updateAnnotation(
+					this.currentFile.path,
+					ann.id,
+					{ color: opt.key },
+					this.currentFingerprint,
+				);
 				this.hidePopover();
 			});
 		}
@@ -1750,7 +1816,13 @@ export class PDFNexusView extends ItemView {
 
 		this.makeActionBtn(actions, "link", "Copy link", () => {
 			if (!this.currentFile) return;
-			const link = buildPdfDeepLink(this.app, this.currentFile.path, ann.page, ann.id);
+			const link = buildPdfDeepLink(
+				this.app,
+				this.currentFile.path,
+				ann.page,
+				ann.id,
+				this.currentFingerprint,
+			);
 			void navigator.clipboard.writeText(`[p.${ann.page}](${link})`);
 			new Notice("Copied PDFNexus jump link.");
 			this.hidePopover();
@@ -1759,7 +1831,11 @@ export class PDFNexusView extends ItemView {
 		this.makeActionBtn(actions, "trash-2", "Delete", () => {
 			if (!this.currentFile) return;
 			this.hidePopover();
-			this.store.deleteAnnotation(this.currentFile.path, ann.id);
+			this.store.deleteAnnotation(
+				this.currentFile.path,
+				ann.id,
+				this.currentFingerprint,
+			);
 			this.selectedAnnotationId = null;
 			new Notice("Annotation removed from PDFNexus.");
 		});
@@ -1846,10 +1922,15 @@ export class PDFNexusView extends ItemView {
 			Boolean(existingLink),
 			(result) => {
 				if (!this.currentFile) return;
-				const updated = this.store.updateAnnotation(this.currentFile.path, ann.id, {
-					comment: result.comment,
-					color: result.color,
-				});
+				const updated = this.store.updateAnnotation(
+					this.currentFile.path,
+					ann.id,
+					{
+						comment: result.comment,
+						color: result.color,
+					},
+					this.currentFingerprint,
+				);
 				if (updated && result.syncNow) {
 					void this.syncAnnotation(updated, false);
 				}
@@ -1870,7 +1951,10 @@ export class PDFNexusView extends ItemView {
 			this.store.settings.sourceProperty,
 		);
 
-		const savedNote = this.store.getDocument(this.currentFile.path)?.lastNotePath;
+		const savedNote = this.store.getDocument(
+			this.currentFile.path,
+			this.currentFingerprint,
+		)?.lastNotePath;
 		if (this.activeNotePath && this.linkedNotes.some((n) => n.path === this.activeNotePath)) {
 			// Keep current selection.
 		} else if (savedNote && this.linkedNotes.some((n) => n.path === savedNote)) {
@@ -1956,9 +2040,13 @@ export class PDFNexusView extends ItemView {
 				row.addEventListener("click", () => {
 					this.activeNotePath = note.path;
 					if (this.currentFile) {
-						this.store.setDocumentState(this.currentFile.path, {
-							lastNotePath: note.path,
-						});
+						this.store.setDocumentState(
+							this.currentFile.path,
+							{
+								lastNotePath: note.path,
+							},
+							this.currentFingerprint,
+						);
 					}
 					this.refreshLinkedNotesUi();
 					this.renderSidebarAnnotations();
@@ -1976,13 +2064,75 @@ export class PDFNexusView extends ItemView {
 		const unsynced = this.store.getUnsyncedAnnotations(
 			this.currentFile.path,
 			targetNote?.path,
+			this.currentFingerprint,
 		);
-		const total = this.store.getAnnotations(this.currentFile.path).length;
+		const total = this.store.getAnnotations(
+			this.currentFile.path,
+			this.currentFingerprint,
+		).length;
 
 		this.syncBarEl.createSpan({
 			cls: "pnx-sync-summary",
 			text: `${total} annotations · ${unsynced.length} unsynced`,
 		});
+	}
+
+	openExportPdfModal(): void {
+		if (!this.currentFile) {
+			new Notice("Open a PDF file first.");
+			return;
+		}
+		const pdf = this.currentFile;
+		const annotations = this.store.getAnnotations(pdf.path, this.currentFingerprint);
+		if (annotations.length === 0) {
+			new Notice("No PDFNexus annotations to export for this PDF.");
+			return;
+		}
+
+		const counts = {
+			total: annotations.length,
+			highlights: annotations.filter((a) => a.kind === "highlight").length,
+			underlines: annotations.filter((a) => a.kind === "underline").length,
+			areas: annotations.filter((a) => a.kind === "area").length,
+		};
+
+		new ExportPdfAnnotationsModal(this.app, pdf.basename, counts, (result) => {
+			void (async () => {
+				try {
+					new Notice("Writing annotations to PDF…");
+					const exported = await exportAnnotationsToVaultPdf(
+						this.app,
+						pdf,
+						annotations,
+						{
+							mode: result.mode,
+							copyBaseName: result.copyBaseName,
+							includeComments: result.includeComments,
+							includeAreas: result.includeAreas,
+							preserveFingerprint: this.currentFingerprint,
+						},
+					);
+					const skippedSuffix =
+						exported.skippedCount > 0
+							? ` (${exported.skippedCount} skipped)`
+							: "";
+					new Notice(
+						`Exported ${exported.exportedCount} annotation(s) to "${exported.file.name}"${skippedSuffix}.`,
+					);
+					if (result.mode === "overwrite" && this.currentFile?.path === pdf.path) {
+						await this.loadPdfFile(pdf, this.currentPage, undefined, true);
+					}
+					if (result.openInNativeAfterExport) {
+						await this.openInNativePdf(exported.file, this.currentPage);
+					}
+				} catch (error) {
+					console.error("PDFNexus failed to export annotations to PDF:", error);
+					new Notice(
+						"Failed to write annotations to PDF (the PDF may be encrypted or read-only).",
+					);
+				}
+			})();
+		}).open();
 	}
 
 	openCreateNoteModal(): void {
@@ -2008,7 +2158,11 @@ export class PDFNexusView extends ItemView {
 						this.store.settings,
 					);
 					this.activeNotePath = note.path;
-					this.store.setDocumentState(pdf.path, { lastNotePath: note.path });
+					this.store.setDocumentState(
+						pdf.path,
+						{ lastNotePath: note.path },
+						this.currentFingerprint,
+					);
 					this.refreshLinkedNotes();
 					new Notice(`Created linked note "${note.basename}".`);
 					if (result.openAfterCreate) {
@@ -2038,7 +2192,11 @@ export class PDFNexusView extends ItemView {
 					this.store.settings.sourceProperty,
 				);
 				this.activeNotePath = note.path;
-				this.store.setDocumentState(pdf.path, { lastNotePath: note.path });
+				this.store.setDocumentState(
+					pdf.path,
+					{ lastNotePath: note.path },
+					this.currentFingerprint,
+				);
 				this.refreshLinkedNotes();
 				new Notice(`Linked "${note.basename}" to this PDF.`);
 			})();
@@ -2089,8 +2247,15 @@ export class PDFNexusView extends ItemView {
 					ann,
 					this.store.settings,
 					existing?.blockId,
+					this.currentFingerprint,
 				);
-				this.store.recordNoteLink(pdf.path, ann.id, note.path, blockId);
+				this.store.recordNoteLink(
+					pdf.path,
+					ann.id,
+					note.path,
+					blockId,
+					this.currentFingerprint,
+				);
 				syncedCount += 1;
 			} catch (error) {
 				console.error("PDFNexus sync error:", error);
@@ -2098,7 +2263,11 @@ export class PDFNexusView extends ItemView {
 		}
 
 		this.activeNotePath = note.path;
-		this.store.setDocumentState(pdf.path, { lastNotePath: note.path });
+		this.store.setDocumentState(
+			pdf.path,
+			{ lastNotePath: note.path },
+			this.currentFingerprint,
+		);
 		this.refreshLinkedNotes();
 		new Notice(`Synced ${syncedCount} annotation(s) to "${note.basename}".`);
 	}
@@ -2123,8 +2292,15 @@ export class PDFNexusView extends ItemView {
 				ann,
 				this.store.settings,
 				existing?.blockId,
+				this.currentFingerprint,
 			);
-			this.store.recordNoteLink(this.currentFile.path, ann.id, note.path, blockId);
+			this.store.recordNoteLink(
+				this.currentFile.path,
+				ann.id,
+				note.path,
+				blockId,
+				this.currentFingerprint,
+			);
 			if (!silent) {
 				new Notice(
 					existing
@@ -2143,14 +2319,16 @@ export class PDFNexusView extends ItemView {
 	private getSelectedAnnotations(): PdfAnnotation[] {
 		if (!this.currentFile || this.selectedIds.size === 0) return [];
 		return this.store
-			.getAnnotations(this.currentFile.path)
+			.getAnnotations(this.currentFile.path, this.currentFingerprint)
 			.filter((ann) => this.selectedIds.has(ann.id));
 	}
 
 	private pruneMultiSelection(): void {
 		if (!this.currentFile || this.selectedIds.size === 0) return;
 		const existingIds = new Set(
-			this.store.getAnnotations(this.currentFile.path).map((a) => a.id),
+			this.store
+				.getAnnotations(this.currentFile.path, this.currentFingerprint)
+				.map((a) => a.id),
 		);
 		for (const id of Array.from(this.selectedIds)) {
 			if (!existingIds.has(id)) {
@@ -2316,7 +2494,12 @@ export class PDFNexusView extends ItemView {
 			dot.addEventListener("click", () => {
 				if (!this.currentFile) return;
 				const ids = selected.map((a) => a.id);
-				const changed = this.store.batchUpdateColor(this.currentFile.path, ids, opt.key);
+				const changed = this.store.batchUpdateColor(
+					this.currentFile.path,
+					ids,
+					opt.key,
+					this.currentFingerprint,
+				);
 				if (changed > 0) {
 					new Notice(`Updated color for ${changed} annotation(s).`);
 				}
@@ -2328,7 +2511,13 @@ export class PDFNexusView extends ItemView {
 		this.makeIconButton(actionRow, "link", "Copy jump links for selected", () => {
 			if (!this.currentFile) return;
 			const lines = selected.map((ann) => {
-				const url = buildPdfDeepLink(this.app, this.currentFile!.path, ann.page, ann.id);
+				const url = buildPdfDeepLink(
+					this.app,
+					this.currentFile!.path,
+					ann.page,
+					ann.id,
+					this.currentFingerprint,
+				);
 				const snippet = ann.text ? ` ${ann.text.slice(0, 80)}${ann.text.length > 80 ? "…" : ""}` : "";
 				return `- [p.${ann.page}](${url})${snippet}`;
 			});
@@ -2347,7 +2536,11 @@ export class PDFNexusView extends ItemView {
 				"Delete",
 				true,
 				() => {
-					const removed = this.store.batchDeleteAnnotations(pdfPath, ids);
+					const removed = this.store.batchDeleteAnnotations(
+						pdfPath,
+						ids,
+						this.currentFingerprint,
+					);
 					this.selectedIds.clear();
 					this.lastSelectedAnchorId = null;
 					if (this.selectedAnnotationId && ids.includes(this.selectedAnnotationId)) {
@@ -2369,7 +2562,7 @@ export class PDFNexusView extends ItemView {
 			return;
 		}
 		this.pruneMultiSelection();
-		const all = this.store.getAnnotations(this.currentFile.path);
+		const all = this.store.getAnnotations(this.currentFile.path, this.currentFingerprint);
 		const targetNote = this.getActiveLinkedNote();
 
 		const filtered = all.filter((ann) => {
@@ -2540,6 +2733,7 @@ export class PDFNexusView extends ItemView {
 								this.currentFile.path,
 								ann.page,
 								ann.id,
+								this.currentFingerprint,
 							);
 							void navigator.clipboard.writeText(`[p.${ann.page}](${url})`);
 							new Notice("Copied jump link.");
@@ -2574,7 +2768,11 @@ export class PDFNexusView extends ItemView {
 						.setIcon("trash-2")
 						.onClick(() => {
 							if (!this.currentFile) return;
-							this.store.deleteAnnotation(this.currentFile.path, ann.id);
+							this.store.deleteAnnotation(
+								this.currentFile.path,
+								ann.id,
+								this.currentFingerprint,
+							);
 							if (this.selectedAnnotationId === ann.id) {
 								this.selectedAnnotationId = null;
 							}

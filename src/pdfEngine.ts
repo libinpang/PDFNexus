@@ -40,6 +40,47 @@ export async function loadPdfDocument(
 	return await task.promise;
 }
 
+export function extractPdfFingerprint(doc: PdfJsDocumentProxy): string | undefined {
+	if (Array.isArray(doc.fingerprints)) {
+		for (const fp of doc.fingerprints) {
+			if (typeof fp === "string" && fp.trim()) {
+				return fp.trim();
+			}
+		}
+	}
+	if (typeof doc.fingerprint === "string" && doc.fingerprint.trim()) {
+		return doc.fingerprint.trim();
+	}
+	return undefined;
+}
+
+export async function computePdfFileFingerprint(
+	app: App,
+	file: TFile,
+): Promise<string | undefined> {
+	const pdfjs = await getPdfJs();
+	const data = await app.vault.readBinary(file);
+	const task = pdfjs.getDocument({
+		data: new Uint8Array(data),
+		useSystemFonts: true,
+		disableFontFace: true,
+		isEvalSupported: false,
+	});
+	try {
+		const doc = await task.promise;
+		const fp = extractPdfFingerprint(doc);
+		await doc.destroy();
+		return fp;
+	} catch {
+		try {
+			await task.destroy();
+		} catch {
+			// Ignore cleanup failure
+		}
+		return undefined;
+	}
+}
+
 function multiplyTransform(m1: number[], m2: number[]): number[] {
 	const a1 = m1[0] ?? 1;
 	const b1 = m1[1] ?? 0;

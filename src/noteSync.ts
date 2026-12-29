@@ -1,5 +1,6 @@
 import { App, MarkdownView, Notice, TFile, WorkspaceLeaf, normalizePath } from "obsidian";
 import { COLOR_MAP, PROTOCOL_ACTION, getBlockId } from "./constants";
+import type { PDFNexusStore } from "./store";
 import type { PDFNexusSettings, PdfAnnotation } from "./types";
 
 const WIKILINK_REGEX = /^\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]$/;
@@ -119,7 +120,13 @@ export function formatWikilink(app: App, file: TFile, sourcePath = ""): string {
 	return `[[${linktext}]]`;
 }
 
-export function buildPdfDeepLink(app: App, pdfPath: string, page: number, annotationId: string): string {
+export function buildPdfDeepLink(
+	app: App,
+	pdfPath: string,
+	page: number,
+	annotationId: string,
+	fingerprint?: string,
+): string {
 	const vaultName = app.vault.getName();
 	const params = new URLSearchParams({
 		vault: vaultName,
@@ -127,6 +134,9 @@ export function buildPdfDeepLink(app: App, pdfPath: string, page: number, annota
 		page: String(page),
 		ann: annotationId,
 	});
+	if (fingerprint?.trim()) {
+		params.set("fp", fingerprint.trim());
+	}
 	return `obsidian://${PROTOCOL_ACTION}?${params.toString()}`;
 }
 
@@ -417,9 +427,16 @@ export function formatAnnotationMarkdown(
 	annotation: PdfAnnotation,
 	settings: PDFNexusSettings,
 	blockId: string,
+	fingerprint?: string,
 ): string {
 	const colorInfo = COLOR_MAP[annotation.color];
-	const deepLink = buildPdfDeepLink(app, pdfFile.path, annotation.page, annotation.id);
+	const deepLink = buildPdfDeepLink(
+		app,
+		pdfFile.path,
+		annotation.page,
+		annotation.id,
+		fingerprint,
+	);
 	const pdfLinktext = app.metadataCache.fileToLinktext(pdfFile, noteFile.path);
 	const nativePageLink = `[[${pdfLinktext}#page=${annotation.page}|p.${annotation.page}]]`;
 
@@ -534,6 +551,68 @@ function findBlockRange(lines: string[], blockId: string): { start: number; end:
 	return { start: matchIdx, end: matchIdx };
 }
 
+export function hasAnnotationBlockInText(content: string, blockId: string): boolean {
+	if (!blockId) return false;
+	const marker = `^${blockId}`;
+	if (!content.includes(marker)) return false;
+	return findBlockRange(content.split(/\r?\n/), blockId) !== null;
+}
+
+export async function reconcileDocumentNoteLinks(
+	app: App,
+	store: PDFNexusStore,
+	pdfPath: string,
+	fingerprint?: string,
+): Promise<number> {
+	const doc = store.getDocument(pdfPath, fingerprint);
+	if (!doc || doc.annotations.length === 0) return 0;
+
+	const noteToBlocks = new Map<string, Set<string>>();
+	for (const ann of doc.annotations) {
+		for (const link of ann.noteLinks) {
+			const set = noteToBlocks.get(link.notePath) ?? new Set<string>();
+			set.add(link.blockId);
+			noteToBlocks.set(link.notePath, set);
+		}
+	}
+
+	let totalPruned = 0;
+	for (const [notePath, blockIds] of noteToBlocks.entries()) {
+		const abstract = app.vault.getAbstractFileByPath(normalizePath(notePath));
+		if (!(abstract instanceof TFile)) {
+			totalPruned += store.pruneMissingBlocksForNote(notePath, () => false, 0);
+			continue;
+		}
+
+		const cache = app.metadataCache.getFileCache(abstract);
+		const cachedBlocks = cache?.blocks;
+		let needsContentCheck = false;
+		for (const blockId of blockIds) {
+			if (!cachedBlocks || !(blockId.toLowerCase() in cachedBlocks)) {
+				needsContentCheck = true;
+				break;
+			}
+		}
+
+		if (!needsContentCheck) continue;
+
+		try {
+			const content = await app.vault.cachedRead(abstract);
+			totalPruned += store.pruneMissingBlocksForNote(
+				notePath,
+				(blockId) =>
+					Boolean(cachedBlocks && blockId.toLowerCase() in cachedBlocks) ||
+					hasAnnotationBlockInText(content, blockId),
+				0,
+			);
+		} catch (error) {
+			console.error(`PDFNexus failed to verify blocks in ${notePath}:`, error);
+		}
+	}
+
+	return totalPruned;
+}
+
 export async function syncAnnotationToNote(
 	app: App,
 	pdfFile: TFile,
@@ -541,6 +620,7 @@ export async function syncAnnotationToNote(
 	annotation: PdfAnnotation,
 	settings: PDFNexusSettings,
 	existingBlockId?: string,
+	fingerprint?: string,
 ): Promise<string> {
 	const blockId = existingBlockId ?? getBlockId(annotation.id);
 	const formattedBlock = formatAnnotationMarkdown(
@@ -550,6 +630,7 @@ export async function syncAnnotationToNote(
 		annotation,
 		settings,
 		blockId,
+		fingerprint,
 	);
 	const blockLines = formattedBlock.split("\n");
 

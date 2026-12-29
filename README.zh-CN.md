@@ -3,14 +3,14 @@
 </p>
 
 <p align="center">
-  <strong>在 Obsidian 内阅读、高亮、批注、框选截图 PDF，并与笔记建立真正的双向链接。</strong>
+  <strong>在 Obsidian 内一站式完成 PDF 阅读、标注、截图、双向笔记联动与标注回写导出。</strong>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> ·
-  <a href="#工作流程">工作流程</a> ·
+  <a href="#核心亮点">核心亮点</a> ·
   <a href="#界面概览">界面概览</a> ·
-  <a href="#详细使用指南">使用指南</a> ·
+  <a href="#功能与使用">功能与使用</a> ·
   <a href="#设置项说明">设置说明</a> ·
   <a href="#安装方式">安装方式</a>
 </p>
@@ -18,15 +18,20 @@
 <p align="center">
   <img alt="Obsidian" src="https://img.shields.io/badge/Obsidian-1.5.0%2B-7c3aed?style=flat-square&logo=obsidian&logoColor=white" />
   <img alt="Platform" src="https://img.shields.io/badge/平台-桌面端%20%26%20移动端-2ea043?style=flat-square" />
-  <img alt="Engine" src="https://img.shields.io/badge/引擎-内置%20PDF.js-3b7a9e?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/协议-MIT-64748b?style=flat-square" />
 </p>
 
 ---
 
-## 为什么做 PDFNexus？
+## 核心亮点
 
-**PDFNexus** 直接复用 Obsidian 内置的 `loadPdfJs()` 引擎与公开 API（零 Node/Electron 依赖，构建体积仅约 60KB），把 **PDF 阅读、划词高亮、下划线、批注、框选截图、关联笔记属性、双向精准跳转与多选批量操作** 整合在一个清爽的视图中，同时原生兼容 Obsidian 的 **属性面板、反向链接、关系图谱与独立新窗口（Popout Window）**。
+- **Obsidian 原生一体化阅读与标注**：直接支持 PDF 连续阅读、全文搜索、5 色高亮与下划线、批注、高清区域截图，并完整兼容桌面端、移动端与独立新窗口（Popout Window）。
+- **真正的笔记双向联动**：通过标准 Frontmatter 属性（`related pdf`）、原生页码链接与块 ID 关联 PDF 与笔记，无缝接入 Obsidian 的**属性面板、反向链接、关系图谱与 Dataview / Bases**。
+- **灵活同步与批量管理**：随时切换自动同步或手动暂存；一份 PDF 可关联多篇笔记，也可将标注同步到库中任意笔记；支持多选批量同步、改色、复制链接与删除。
+- **同步状态实时感知**：在 Markdown 笔记中删掉某条已同步的 Callout 后，PDF 侧对应标注会自动变回**未同步（Unsynced）**，状态始终与笔记一致。
+- **抗重命名的分片存储**：标注按 PDF 独立分片保存并以文档指纹关联，即使在 Obsidian 外部重命名或移动 PDF，重新打开或点击旧链接仍可自动找回标注并精准跳转。
+- **导出标注回写到 PDF**：一键将高亮、下划线、区域框与批注写入标准 PDF 标注（支持另存副本或覆盖原文件），方便在 macOS 预览、Adobe Acrobat、Zotero 等软件中查看与分享。
+- **灵活的截图附件目录**：框选截图支持 6 种保存位置——默认存于当前 PDF 所在文件夹下的 `assets/` 目录，也可随关联笔记存放、集中存放或跟随 Obsidian 默认附件设置。
 
 ---
 
@@ -35,19 +40,6 @@
 <p align="center">
   <img src="docs/workflow-overview.svg" alt="PDFNexus 工作流程" width="100%" />
 </p>
-
-```mermaid
-flowchart LR
-    A["仓库中的 PDF"] --> B["PDFNexus 阅读器"]
-    B --> C["高亮 / 下划线 / 批注 / 框选截图 PNG"]
-    C --> D{"是否开启 Auto-sync?"}
-    D -- "开启" --> E["关联 Markdown 笔记"]
-    D -- "关闭" --> F["暂存为 Unsynced"]
-    F -->|"单条 Sync / 多选批量同步"| E
-    E -->|"related pdf: [[file.pdf]]"| A
-    E -->|"[[file.pdf#page=N]] / obsidian://pdf-nexus?..."| B
-    B -->|"点击 ↗ 跳回笔记 ^pnx-xxxxxxxx"| E
-```
 
 ---
 
@@ -59,53 +51,36 @@ flowchart LR
 
 | 编号 | 区域 | 功能说明 |
 | :---: | :--- | :--- |
-| **1** | **无接缝高亮** | 同一条高亮的所有行矩形放在同一个独立透明组里统一合成，行间重叠处不会出现深色横线，白底论文与深色背景 PDF 都清晰耐看。 |
-| **2** | **标注操作弹窗** | 紧贴被点击的标记弹出（独立新窗口中同样跟随当前窗口）。支持改色、编辑批注、跳回笔记、同步/更新、复制深链与删除。 |
-| **3** | **紧凑悬浮搜索** | `Cmd/Ctrl+F` 在 PDF 阅读区右上角弹出 340px 毛玻璃搜索卡片，不占整行宽度；直接在 PDF 页面高亮所有匹配项（当前项橙色），并平滑滚动居中。 |
-| **4** | **框选截图区域** | 切换到裁剪工具后拖动框选图表或公式，自动以 2.5× 清晰度保存为 PNG 并以 `![[...png]]` 嵌入笔记。 |
+| **1** | **高亮与标注** | 支持 5 种颜色高亮或下划线；点击任意标记即可查看详情或跳回关联笔记。 |
+| **2** | **快捷操作弹窗** | 紧贴被点击的标注弹出，快速改色、编辑批注、跳回笔记、同步/更新、复制深链或删除。 |
+| **3** | **PDF 内全文搜索** | 按 `Cmd/Ctrl+F` 全文检索，页面实时高亮匹配项，点击结果片段即可定位。 |
+| **4** | **区域框选截图** | 拖动框选图表、表格或公式，自动保存为高清 PNG 并以 `![[...png]]` 嵌入笔记。 |
+| **5** | **导出标注到 PDF** | 将标注回写为标准 PDF 标注，支持另存带标注副本或覆盖原 PDF，方便跨软件查看。 |
 
 ---
 
-## 详细使用指南
+## 功能与使用
 
-### 1. 打开 PDF
+### 1. 打开与阅读 PDF
 
-支持多种入口打开任意 `.pdf` 文件：
+支持多种方式打开仓库中的 PDF：
+- **左侧功能栏（Ribbon）**：点击 PDFNexus 图标快速搜索打开。
+- **文件列表右键**：右键 `.pdf` 文件 → **Open in PDFNexus**；右键已关联的 `.md` 笔记 → **Open source PDF in PDFNexus**。
+- **命令面板**（`Cmd/Ctrl+P`）：`Open PDF in PDFNexus`、`Open current PDF in PDFNexus`、`Create linked note for current PDF`、`Link existing note to current PDF`、`Export annotations to PDF`。
+- **自动接管（可选）**：在设置中开启 **Open PDF files in PDFNexus automatically** 即可默认用 PDFNexus 打开 PDF，工具栏右侧 `↗` 可随时切回 Obsidian 原生阅读器。
 
-- **左侧功能栏（Ribbon）**：点击 PDFNexus 图标，模糊搜索选择仓库中的 PDF。
-- **文件管理器右键**：右键任意 `.pdf` 文件 → **Open in PDFNexus**。
-- **已关联笔记右键**：右键含 `related pdf` 属性的 `.md` 笔记 → **Open source PDF in PDFNexus**。
-- **命令面板**（`Cmd/Ctrl+P`）：
-  - `Open PDF in PDFNexus`：选择并打开 PDF
-  - `Open current PDF in PDFNexus`：把当前正在查看的 PDF 切到 PDFNexus
-  - `Create linked note for current PDF`：为当前 PDF 新建关联笔记
-  - `Link existing note to current PDF`：将已有笔记关联到当前 PDF
-- **自动打开（可选）**：可在设置中开启 **Open PDF files in PDFNexus automatically**（默认关闭）。工具栏右侧的 `↗` 按钮可随时跳回 Obsidian 原生 PDF 阅读器。
+支持连续滚动、缩放与自适应宽度（点击缩放百分比）、全文搜索（`Cmd/Ctrl+F`）以及独立新窗口阅读。
 
-### 2. 阅读、缩放与搜索
+### 2. 高亮、批注与框选截图
 
-- **连续滚动懒加载**：使用 `IntersectionObserver` 按需渲染，大体积论文也流畅。
-- **离屏双缓冲与防乱码**：
-  - 每页先在离屏 Canvas 上完成绘制再原子替换，避免缩放/滚动闪白。
-  - 全局启用 **`disableFontFace: true`** 直接用 Canvas 矢量路径绘制内嵌字体，彻底解决多 PDF 并开时的字体冲突乱码（如英文论文串入其他中文 PDF 字形）以及独立窗口正文空白问题。
-- **缩放**：点击 `-` / `+` 缩放，或直接点击百分比按钮（如 `125%`）一键 **自适应宽度**。
-- **搜索（`Cmd/Ctrl+F`）**：
-  - 实时在全部页面搜索并在卡片内用黄色底标记关键词。
-  - 按 `Enter` / `Shift+Enter` 或点击 `⌃` / `⌄` 切换匹配项，自动确保目标页已渲染并滚动到屏幕中央。
-  - 按 `Esc` 或点击 `×` 关闭搜索并清空页面高亮。
+- **选择工具（默认）**：划选正文后自动弹出悬浮工具条，一键高亮、下划线、带批注高亮或复制文本。
+- **高亮 / 下划线工具**：按当前选定颜色划选即刻生成标记。
+- **区域截图工具**：框选任意图表、公式或区域，自动生成高清 PNG 并可同步嵌入笔记。
 
-### 3. 高亮、下划线、批注与框选截图
+### 3. 关联笔记与双向同步
 
-- **Select（默认选择工具）**：正常划词选择文字，整段选区正上方自动出现悬浮工具条（不遮挡正文），提供 5 种扁平纯色圆点、下划线、带批注高亮和复制。
-- **Highlight / Underline 工具**：按当前激活的颜色，划选松手即刻生成高亮或下划线。
-- **Area / Crop 截图工具**：拖动框选图表、公式或区域，自动生成 2.5× 高清 PNG 保存到资源目录（默认 `PDFNexus Assets/`）。
-- **独立新窗口（Popout Window）**：将 PDFNexus 标签页拖到独立新窗口后，插件会自动检测 `ownerDocument` 变化并重绑渲染环境、选区、拖拽截图、搜索高亮与弹出菜单，所有浮层都会准确出现在当前窗口中。
-
-### 4. 创建与关联笔记
-
-在右侧边栏的 **Linked notes** 区域：
-
-- **新建关联笔记**（`file-plus` 图标）：输入标题与文件夹（接入 Obsidian 原生 `AbstractInputSuggest` 文件夹自动补全）。新建的笔记**正文完全留空**，只写入 frontmatter 属性：
+在右侧边栏 **Linked notes** 区域：
+- **新建关联笔记**（`file-plus`）：自动创建正文留空、仅含关联属性的笔记：
 
   ```yaml
   ---
@@ -113,12 +88,9 @@ flowchart LR
   ---
   ```
 
-- **关联已有笔记**（`link-2` 图标）：选择仓库内任意 `.md` 笔记，自动写入或追加 `related pdf` 双向链接属性。
-- **一对多支持**：同一份 PDF 可以关联多篇笔记，点击任意一行（居中圆点指示）切换当前同步目标笔记，点击右侧 `↗` 在分栏中打开该笔记。
+- **关联已有笔记**（`link-2`）：选择仓库中任意 Markdown 笔记建立关联。支持一篇 PDF 关联多篇笔记，点击切换当前同步目标或分栏打开。
 
-### 5. 同步内容与双向跳转
-
-每条同步到笔记的标注都会写成标准的 Obsidian Callout，并附带唯一块 ID：
+同步后以标准 Obsidian Callout 写入笔记：
 
 ```markdown
 > [!quote]+ Highlight · Yellow · p.3
@@ -126,40 +98,31 @@ flowchart LR
 >
 > **Note:** 你的批注内容（可选）
 >
-> [[References/paper.pdf#page=3|p.3]] · [↗ PDFNexus](obsidian://pdf-nexus?vault=MyVault&file=References%2Fpaper.pdf&page=3&ann=a1b2c3d4) ^pnx-a1b2c3d4
+> [[References/paper.pdf#page=3|p.3]] · [↗ PDFNexus](obsidian://pdf-nexus?...) ^pnx-a1b2c3d4
 ```
-
-框选截图则自动嵌入 PNG：
 
 ```markdown
 > [!example]+ Image excerpt · p.5
-> ![[PDFNexus Assets/paper-p5-e5f6g7h8.png]]
+> ![[assets/paper-p5-e5f6g7h8.png]]
 >
-> [[References/paper.pdf#page=5|p.5]] · [↗ PDFNexus](obsidian://pdf-nexus?vault=MyVault&file=References%2Fpaper.pdf&page=5&ann=e5f6g7h8) ^pnx-e5f6g7h8
+> [[References/paper.pdf#page=5|p.5]] · [↗ PDFNexus](obsidian://pdf-nexus?...) ^pnx-e5f6g7h8
 ```
 
-- **笔记 → PDF**：
-  - 点击 **`↗ PDFNexus`**：自动打开该 PDF（已有标签页则直接复用），跳转到对应页并柔和闪烁定位到该条标记。
-  - 点击 **`[[...#page=N|p.N]]`**：原生 Obsidian 链接，可在关系图谱、反向链接以及无插件环境下正常使用。
-- **PDF → 笔记**：
-  - 点击侧边栏已同步卡片右下角的 **`↗`** 或标记弹窗中的 **`Jump to note`**，直接打开对应笔记并定位到 `^pnx-xxxxxxxx` 段落。
-- **自动同步与手动同步**：
-  - 工具栏右侧可一键切换 **`Auto-sync`**（自动同步）与 **`Manual sync`**（仅暂存）。
-  - 未同步的条目会显示 **`Unsynced`** 状态徽章与 **`Sync`** 胶囊按钮，点击即可同步到当前目标笔记。
-  - 通过卡片 **`…` 菜单 → `Sync to chosen note…`**（或标记弹窗中的 **`Choose note…`**），可以把未同步或已同步的标注手动同步到仓库中的**任意笔记**（若尚未关联会自动补写 `related pdf` 属性）。
-  - 修改批注或颜色后，点击 **`Update`**（`refresh-cw`）即可原位更新笔记中对应的 Callout 块，不影响笔记其他内容。
+- **笔记 → PDF**：点击 `↗ PDFNexus` 直接跳转到对应页码并定位该条标注（PDF 重命名或移动后仍可找回）；原生 `[[...#page=N|p.N]]` 链接脱离插件也依然可用。
+- **PDF → 笔记**：点击已同步卡片的 `↗` 或弹窗中的 **Jump to note**，直接定位到笔记中对应的 Callout 块。
+- **自动同步与手动同步**：工具栏可一键切换 **Auto-sync / Manual sync**；未同步条目可单条同步、发送到任意笔记，或在修改批注/颜色后原位更新。
+- **同步状态自动更新**：在笔记中删除某条已同步的 Callout 后，PDF 侧该标注会自动恢复为 **Unsynced** 状态。
 
-### 6. 多选与批量操作
+### 4. 多选与批量操作
 
-- 默认浏览态**不显示复选框**，保持界面清爽；点击筛选栏右侧的 **多选切换按钮**（`list-checks` 图标）后才进入多选模式并显示复选框。
-- 也支持直接按住 **`Cmd/Ctrl` + 点击** 或 **`Shift` + 点击** 快速进入多选（`Shift` 支持连续范围连选）。
-- 进入多选后，点击卡片任意位置即可勾选，顶部批量操作栏支持：
-  - **Select all / Clear / Done**（也可按 `Esc` 退出）
-  - **Sync**：批量同步到当前目标笔记
-  - **选择其他笔记**：批量同步到任意指定笔记（自动补写 `related pdf` 属性）
-  - **批量改色**：5 个纯色圆点一键统一修改颜色
-  - **批量复制跳转链接**：输出 Markdown 列表格式
-  - **批量删除**：弹窗二次确认，仅删除 PDFNexus 内部记录，不删已写入笔记的内容
+点击筛选栏（`All / Text / Images / Unsynced`）右侧的多选按钮，或直接用 `Cmd/Ctrl + 点击`、`Shift + 点击` 选中多条标注，即可批量**同步、发送到指定笔记、改色、复制跳转链接或删除**。
+
+### 5. 导出标注回写到 PDF
+
+点击工具栏右侧的**下载图标**、通过命令面板运行 `Export annotations to PDF`，或在文件列表中右键已有标注的 PDF：
+- **另存为带标注副本（推荐）**：在原 PDF 同目录生成 `<文件名> (annotated).pdf`，不改动原文件。
+- **覆盖原 PDF**：直接回写到原 PDF，重复导出不会产生重复叠层，且保留其他 PDF 软件创建的标注。
+- 导出的高亮、下划线、区域框与中文/多语言批注可在 macOS 预览、Adobe Acrobat、Zotero、Chrome 及 Obsidian 原生阅读器中正常查看。
 
 ---
 
@@ -167,44 +130,42 @@ flowchart LR
 
 | 设置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| Frontmatter property name | `related pdf` | 写入关联笔记的属性名（如需无括号 Dataview 查询可改为 `related_pdf`）。 |
-| Default note folder | *（PDF 所在文件夹）* | 新建关联笔记的默认目录，支持输入文件夹名自动补全。 |
-| Annotations section heading | *（留空）* | 可选：同步标注时插入到该标题下方；留空则直接追加到笔记末尾。 |
-| Image excerpts folder | `PDFNexus Assets` | 框选截图 PNG 的保存目录，支持输入文件夹名自动补全。 |
-| Include native PDF page link | `开启` | 同时写入原生 `[[file.pdf#page=N|p.N]]` 链接与 PDFNexus 深度链接。 |
-| Auto-sync new annotations | `开启` | 新增标注时自动追加到当前选中的关联笔记。 |
-| Open linked notes in split pane | `开启` | 在 PDF 右侧分栏打开关联笔记，不覆盖当前标签页。 |
-| Open PDF files in PDFNexus automatically | `关闭` | 打开 PDF 时是否自动切换到 PDFNexus。 |
+| Frontmatter property name | `related pdf` | 写入关联笔记的 Frontmatter 属性名。 |
+| Default note folder | *（PDF 所在文件夹）* | 新建关联笔记的默认目录。 |
+| Annotations section heading | *（留空）* | 可选：同步标注时插入到该标题下方；留空则追加到文末。 |
+| Image excerpts location | `Subfolder under current PDF's folder` | 截图保存位置：当前 PDF 文件夹、当前 PDF 子文件夹、关联笔记文件夹、关联笔记子文件夹、指定目录或跟随 Obsidian 附件设置。 |
+| Attachment subfolder name | `assets` | 子文件夹模式下的目录名，支持多级路径（如 `assets/images`）。 |
+| Image excerpts folder | `PDFNexus Assets` | 选择「指定目录」模式时的保存路径。 |
+| Include native PDF page link | `开启` | 同步时附带原生 `[[file.pdf#page=N|p.N]]` 链接。 |
+| Auto-sync new annotations | `开启` | 新增标注时自动同步到当前关联笔记。 |
+| Open linked notes in split pane | `开启` | 在 PDF 旁分栏打开关联笔记。 |
+| Open PDF files in PDFNexus automatically | `关闭` | 打开 PDF 时默认使用 PDFNexus。 |
 | Default highlight color | `Yellow` | 默认高亮/下划线颜色。 |
-| Default zoom | `1.25` | 首次打开 PDF 时的默认缩放比例。 |
-| Show sidebar by default | `开启` | 打开 PDFNexus 时默认展开右侧栏。 |
+| Default zoom | `1.25` | 首次打开 PDF 的默认缩放比例。 |
+| Show sidebar by default | `开启` | 打开 PDFNexus 时默认展开右侧边栏。 |
 
 ---
 
-## 数据存储与删除行为
+## 数据与安全
 
-- 所有标注记录与阅读进度保存在插件目录的 `data.json` 中。
-- **重命名 / 移动** PDF 或关联笔记时，插件通过 `vault.on("rename")` 自动同步路径，标注不会丢失。
-- **删除 PDF 时**：`data.json` 中该 PDF 的内部标注记录会被移除；但**已同步到 Markdown 笔记中的 Callout、批注、`related pdf` 属性以及 `PDFNexus Assets/` 中的截图 PNG 均会完整保留**，不会破坏笔记内容。
-- **删除关联 `.md` 笔记时**：只会移除标注里的 `noteLinks` 引用项，PDF 上的标注不受影响。
+- **默认不修改原 PDF**：除非你主动选择「覆盖原 PDF」导出，否则原 PDF 文件始终保持只读、不被改写。
+- **按 PDF 分片存储**：全局配置保存在 `data.json`，每篇 PDF 的标注各自存放在插件目录的 `annotations/` 独立文件中，读写轻量、对云同步友好。
+- **重命名与删除安全**：重命名或移动 PDF 时通过文档指纹保留标注；删除 PDF 或在 PDFNexus 中删除标注，均不会删除你已同步到 Markdown 笔记中的内容和截图文件。
 
 ---
 
 ## 安装方式
 
-### 手动安装
-
-1. 将本仓库中的 `main.js`、`manifest.json` 和 `styles.css` 复制到 `<你的仓库>/.obsidian/plugins/pdf-nexus/`。
-2. 在 Obsidian 中重载并打开 **设置 → 第三方插件**，启用 **PDFNexus**。
-
-> **提交社区插件说明**：Obsidian 要求本地插件目录名与 `manifest.json` 中的小写 `id` 保持一致（`pdf-nexus`）。
+1. 从最新的 [GitHub Releases](https://github.com/libinpang/PDFNexus/releases) 下载 `main.js`、`manifest.json` 和 `styles.css`。
+2. 放入 `<你的仓库>/.obsidian/plugins/pdf-nexus/`。
+3. 重载 Obsidian，在 **设置 → 第三方插件** 中启用 **PDFNexus**。
 
 ## 本地开发
 
 ```bash
 npm install
+npm run check
 npm run build
-npm run lint
 ```
 
 ## 开源协议

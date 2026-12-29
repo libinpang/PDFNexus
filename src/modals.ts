@@ -297,3 +297,167 @@ export class ConfirmModal extends Modal {
 		this.contentEl.empty();
 	}
 }
+
+export interface ExportPdfModalResult {
+	mode: "copy" | "overwrite";
+	copyBaseName: string;
+	includeComments: boolean;
+	includeAreas: boolean;
+	openInNativeAfterExport: boolean;
+}
+
+export interface ExportPdfAnnotationCounts {
+	total: number;
+	highlights: number;
+	underlines: number;
+	areas: number;
+}
+
+export class ExportPdfAnnotationsModal extends Modal {
+	private mode: "copy" | "overwrite" = "copy";
+	private copyBaseName: string;
+	private includeComments = true;
+	private includeAreas = true;
+	private openInNativeAfterExport = true;
+
+	constructor(
+		app: App,
+		private readonly pdfBaseName: string,
+		private readonly counts: ExportPdfAnnotationCounts,
+		private readonly onSubmit: (result: ExportPdfModalResult) => void,
+	) {
+		super(app);
+		this.copyBaseName = `${pdfBaseName} (annotated)`;
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("pnx-modal");
+
+		contentEl.createEl("h2", { text: "Export annotations to PDF" });
+
+		const parts: string[] = [];
+		if (this.counts.highlights > 0) {
+			parts.push(
+				`${this.counts.highlights} highlight${this.counts.highlights === 1 ? "" : "s"}`,
+			);
+		}
+		if (this.counts.underlines > 0) {
+			parts.push(
+				`${this.counts.underlines} underline${this.counts.underlines === 1 ? "" : "s"}`,
+			);
+		}
+		if (this.counts.areas > 0) {
+			parts.push(`${this.counts.areas} area box${this.counts.areas === 1 ? "" : "es"}`);
+		}
+		contentEl.createEl("p", {
+			cls: "pnx-modal-message",
+			text: `Write ${this.counts.total} PDFNexus annotation${this.counts.total === 1 ? "" : "s"} (${parts.join(", ")}) as standard PDF annotations readable in Preview, Acrobat, Zotero, and other PDF viewers.`,
+		});
+
+		const detailContainer = contentEl.createDiv();
+		let exportBtn: HTMLButtonElement | null = null;
+
+		const renderModeDetail = (): void => {
+			detailContainer.empty();
+			if (this.mode === "copy") {
+				new Setting(detailContainer)
+					.setName("Output filename")
+					.setDesc("Saved in the same folder as the original PDF (.pdf added automatically).")
+					.addText((text) => {
+						text.setPlaceholder(`${this.pdfBaseName} (annotated)`);
+						text.setValue(this.copyBaseName);
+						text.onChange((val) => {
+							this.copyBaseName = val;
+						});
+					});
+			} else {
+				const warn = detailContainer.createDiv({ cls: "pnx-modal-preview" });
+				warn.createEl("div", {
+					cls: "pnx-modal-preview-label",
+					text: "Overwrite notice:",
+				});
+				warn.createEl("div", {
+					text: "Previous PDFNexus annotations inside this PDF will be replaced idempotently; annotations created in other PDF apps are preserved. Because PDF.js renders embedded annotations on the page, overwriting may visually layer them beneath PDFNexus overlays.",
+				});
+			}
+			if (exportBtn) {
+				exportBtn.className = this.mode === "overwrite" ? "mod-warning" : "mod-cta";
+				exportBtn.setText(this.mode === "overwrite" ? "Overwrite PDF" : "Export copy");
+			}
+		};
+
+		new Setting(contentEl)
+			.setName("Export target")
+			.setDesc("Save a separate annotated copy or write directly back to the original PDF.")
+			.addDropdown((dropdown) => {
+				dropdown.addOption("copy", "Save as annotated copy (recommended)");
+				dropdown.addOption("overwrite", "Overwrite original PDF");
+				dropdown.setValue(this.mode);
+				dropdown.onChange((val) => {
+					this.mode = val === "overwrite" ? "overwrite" : "copy";
+					renderModeDetail();
+				});
+			});
+
+		contentEl.appendChild(detailContainer);
+
+		new Setting(contentEl)
+			.setName("Include comments as PDF notes")
+			.setDesc("Attach your PDFNexus comments to the exported PDF annotations.")
+			.addToggle((toggle) => {
+				toggle.setValue(this.includeComments);
+				toggle.onChange((val) => {
+					this.includeComments = val;
+				});
+			});
+
+		if (this.counts.areas > 0) {
+			new Setting(contentEl)
+				.setName("Include area capture boxes")
+				.setDesc("Export captured area excerpts as standard PDF rectangle annotations.")
+				.addToggle((toggle) => {
+					toggle.setValue(this.includeAreas);
+					toggle.onChange((val) => {
+						this.includeAreas = val;
+					});
+				});
+		}
+
+		new Setting(contentEl)
+			.setName("Open exported PDF in Obsidian viewer")
+			.setDesc("Preview the embedded PDF annotations in Obsidian's built-in PDF viewer.")
+			.addToggle((toggle) => {
+				toggle.setValue(this.openInNativeAfterExport);
+				toggle.onChange((val) => {
+					this.openInNativeAfterExport = val;
+				});
+			});
+
+		const buttonRow = contentEl.createDiv({ cls: "pnx-modal-actions" });
+		const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+
+		exportBtn = buttonRow.createEl("button", {
+			text: "Export copy",
+			cls: "mod-cta",
+		});
+		exportBtn.addEventListener("click", () => {
+			this.onSubmit({
+				mode: this.mode,
+				copyBaseName: this.copyBaseName.trim() || `${this.pdfBaseName} (annotated)`,
+				includeComments: this.includeComments,
+				includeAreas: this.includeAreas,
+				openInNativeAfterExport: this.openInNativeAfterExport,
+			});
+			this.close();
+		});
+
+		renderModeDetail();
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}

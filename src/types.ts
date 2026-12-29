@@ -41,6 +41,7 @@ export interface PdfAnnotation {
 }
 
 export interface PdfDocumentRecord {
+	fingerprint?: string;
 	pdfPath: string;
 	lastOpenedPage?: number;
 	lastZoom?: number;
@@ -65,8 +66,10 @@ export interface PDFNexusSettings {
 }
 
 export interface PersistedData {
+	version?: number;
 	settings: PDFNexusSettings;
-	documents: Record<string, PdfDocumentRecord>;
+	/** Legacy v1 inline documents map (automatically migrated to per-PDF shards on load). */
+	documents?: Record<string, PdfDocumentRecord>;
 }
 
 export interface HighlightColorOption {
@@ -121,6 +124,8 @@ export interface PdfJsPageProxy {
 
 export interface PdfJsDocumentProxy {
 	numPages: number;
+	fingerprints?: Array<string | null>;
+	fingerprint?: string;
 	getPage(pageNumber: number): Promise<PdfJsPageProxy>;
 	destroy(): Promise<void>;
 }
