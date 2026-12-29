@@ -1,6 +1,6 @@
 {
   "name": "pdf-nexus",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Read, highlight, annotate, and capture PDF excerpts with bidirectional links to vault notes.",
   "main": "main.js",
   "type": "module",
