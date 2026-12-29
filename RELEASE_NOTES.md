@@ -1,9 +1,6 @@
-- Add flexible image excerpt save location options in **Settings → Image excerpts location**:
-  - **Specified folder** (default `PDFNexus Assets`, backward compatible with existing configs).
-  - **Same folder as current PDF**.
-  - **Subfolder under current PDF's folder** (default `assets`, supports nested paths like `assets/images`).
-  - **Same folder as linked note** (falls back to the PDF's folder if no note is linked).
-  - **Subfolder under linked note's folder** (default `assets`, falls back to the PDF's folder if no note is linked).
-  - **Follow Obsidian's attachment folder** (uses `fileManager.getAvailablePathForAttachment`, with fallback on Obsidian < 1.5.7).
-- Add an inline **Attachment subfolder name** setting with live example path preview and safe path normalization (filters `.`/`..` segments and extra slashes).
-- Validate persisted `assetsLocationMode` on load and reuse the active linked note lookup during area screenshot capture.
+- **Per-PDF sharded storage**: Store each PDF's annotations and reading state in `<plugin-dir>/annotations/<fingerprint>.json` while keeping `data.json` for global settings only (with automatic migration from legacy `data.json`).
+- **PDF.js fingerprint primary key & rename-resilient deep links**: Preserve annotations when PDFs are moved or renamed inside or outside Obsidian, and resolve `obsidian://pdf-nexus` links via `annotationId`, fingerprint (`fp`) scan, or unique filename fallback.
+- **Export annotations to standard PDF**: Write highlights, underlines, area capture boxes, and Unicode/CJK comments back into ISO 32000 PDF annotations (save as annotated copy or overwrite idempotently while preserving third-party annotations) via the toolbar download button, Command Palette, or PDF context menu.
+- **Live sync status reconciliation**: Deleting a synced Callout block inside a linked Markdown note automatically marks the corresponding PDF annotation back to **Unsynced** (both in real time and on PDF open).
+- **Default image excerpts location**: Default to saving captured screenshots in an `assets/` subfolder under the current PDF's folder (`pdf-subfolder`).
+- **Updated documentation**: Refreshed `README.md`, `README.zh-CN.md`, and `docs/*.svg` illustrations to reflect current features and interface.
