@@ -44,6 +44,7 @@ export interface PdfDocumentRecord {
 	fingerprint?: string;
 	pdfPath: string;
 	lastOpenedPage?: number;
+	lastPageOffsetRatio?: number;
 	lastZoom?: number;
 	lastNotePath?: string;
 	annotations: PdfAnnotation[];
@@ -58,6 +59,7 @@ export interface PDFNexusSettings {
 	assetsSubfolder: string;
 	autoSyncNewAnnotations: boolean;
 	autoOpenPdfInNexus: boolean;
+	deleteAnnotationsOnPdfDelete: boolean;
 	defaultHighlightColor: HighlightColorKey;
 	defaultZoom: number;
 	includeNativePageLink: boolean;

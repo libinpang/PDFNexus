@@ -136,6 +136,13 @@ export class PDFNexusView extends ItemView {
 
 	private pendingOpenPage: number | null = null;
 	private pendingAnnotationId: string | null = null;
+	private pendingRestore: {
+		page: number;
+		offsetRatio: number;
+		annotationId: string | null;
+	} | null = null;
+	private isRestoringPosition = false;
+	private scrollerResizeObserver: ResizeObserver | null = null;
 	private loadToken = 0;
 	private embeddedPdfNexusIds: Set<string> = new Set();
 	private strippedEmbeddedForDisplay = false;
@@ -166,7 +173,14 @@ export class PDFNexusView extends ItemView {
 	private selectionToolbarEl: HTMLElement | null = null;
 	private selectionToolbarCleanup: (() => void) | null = null;
 	private popoverEl: HTMLElement | null = null;
+	private popoverAnnotationId: string | null = null;
 	private popoverCleanup: (() => void) | null = null;
+	private pagePointerDown: {
+		x: number;
+		y: number;
+		popoverAnnId: string | null;
+	} | null = null;
+	private suppressNextAnnotationClick = false;
 
 	// Drag state for area capture
 	private dragState: {
@@ -216,21 +230,21 @@ export class PDFNexusView extends ItemView {
 	getState(): Record<string, unknown> {
 		return {
 			file: this.currentFile?.path ?? null,
-			page: this.currentPage,
 		};
 	}
 
 	async setState(
-		state: { file?: unknown; page?: unknown },
+		state: { file?: unknown; targetPage?: unknown },
 		result: { history: boolean },
 	): Promise<void> {
 		await super.setState(state, result);
 		const filePath = typeof state.file === "string" ? state.file : null;
-		const page = typeof state.page === "number" ? state.page : undefined;
+		const targetPage =
+			typeof state.targetPage === "number" ? state.targetPage : undefined;
 		if (filePath) {
 			const file = this.app.vault.getAbstractFileByPath(normalizePath(filePath));
 			if (file instanceof TFile && file.extension.toLowerCase() === "pdf") {
-				await this.loadPdfFile(file, page);
+				await this.loadPdfFile(file, targetPage);
 				return;
 			}
 		}
@@ -269,9 +283,26 @@ export class PDFNexusView extends ItemView {
 			this.updateCurrentPageFromScroll();
 		});
 
+		this.registerDomEvent(this.pagesHostEl, "mousedown", (evt) => {
+			this.suppressNextAnnotationClick = false;
+			if (evt.button !== 0 || this.activeTool === "area") {
+				this.pagePointerDown = null;
+				return;
+			}
+			this.pagePointerDown = {
+				x: evt.clientX,
+				y: evt.clientY,
+				popoverAnnId: this.popoverAnnotationId,
+			};
+		});
+
 		this.registerDomEvent(this.pagesHostEl, "mouseup", (evt) => {
 			if (this.dragState) return;
 			this.handleTextSelection(evt);
+		});
+
+		this.registerDomEvent(this.pagesHostEl, "click", (evt) => {
+			this.handlePageAnnotationClick(evt);
 		});
 
 		this.registerDomEvent(this.contentEl, "mousedown", (evt) => {
@@ -279,11 +310,14 @@ export class PDFNexusView extends ItemView {
 			if (!target) return;
 			if (
 				this.selectedAnnotationId &&
-				!target.closest(".pnx-ann-rect") &&
 				!target.closest(".pnx-popover") &&
 				!target.closest(".pnx-ann-card") &&
 				!target.closest(".pnx-modal")
 			) {
+				const pageEl = target.closest<HTMLElement>(".pnx-page");
+				if (pageEl && this.hitTestAnnotationAtPoint(evt.clientX, evt.clientY, pageEl)) {
+					return;
+				}
 				this.selectedAnnotationId = null;
 				this.refreshAllOverlays();
 				this.renderSidebarAnnotations();
@@ -333,12 +367,31 @@ export class PDFNexusView extends ItemView {
 				) {
 					// Tab moved between main window and a popout window: rebind PDF.js
 					// document, font loading, canvas ownership, and IntersectionObserver.
+					this.persistCurrentReadingPosition();
 					const file = this.currentFile;
-					const page = this.currentPage;
-					void this.loadPdfFile(file, page, undefined, true);
+					void this.loadPdfFile(file, undefined, undefined, true);
+					return;
+				}
+				this.tryApplyPendingRestore();
+			}),
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", (leaf) => {
+				if (leaf === this.leaf) {
+					this.tryApplyPendingRestore();
 				}
 			}),
 		);
+
+		if (typeof ResizeObserver !== "undefined") {
+			this.scrollerResizeObserver = new ResizeObserver(() => {
+				if (this.pendingRestore && this.scrollerEl.clientHeight > 0) {
+					this.tryApplyPendingRestore();
+				}
+			});
+			this.scrollerResizeObserver.observe(this.scrollerEl);
+		}
 
 		if (!this.currentFile) {
 			this.renderEmptyState();
@@ -346,6 +399,11 @@ export class PDFNexusView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
+		this.persistCurrentReadingPosition();
+		void this.store.flushDirtyShards();
+		this.scrollerResizeObserver?.disconnect();
+		this.scrollerResizeObserver = null;
+		this.pendingRestore = null;
 		this.unsubscribeStore?.();
 		this.unsubscribeStore = null;
 		this.hideSelectionToolbar();
@@ -902,7 +960,13 @@ export class PDFNexusView extends ItemView {
 			return;
 		}
 
+		if (this.currentFile && this.pdfDoc && this.currentFile.path !== file.path) {
+			this.persistCurrentReadingPosition();
+		}
+
 		await this.teardownPdf();
+		this.isRestoringPosition = true;
+		this.pendingRestore = null;
 		this.currentFile = file;
 		this.currentFingerprint = undefined;
 		this.multiSelectMode = false;
@@ -991,20 +1055,32 @@ export class PDFNexusView extends ItemView {
 			this.setupIntersectionObserver();
 			this.renderSidebarAnnotations();
 
+			const hasExplicitPage = this.pendingOpenPage !== null;
 			const initialPage =
 				this.pendingOpenPage ??
 				(docRecord?.lastOpenedPage && docRecord.lastOpenedPage <= this.totalPages
 					? docRecord.lastOpenedPage
 					: 1);
+			const initialOffsetRatio = hasExplicitPage
+				? 0
+				: (docRecord?.lastPageOffsetRatio ?? 0);
 
-			window.setTimeout(() => {
-				this.goToPage(initialPage, false);
-				if (this.pendingAnnotationId) {
-					this.focusAnnotation(this.pendingAnnotationId);
-					this.pendingAnnotationId = null;
-				}
-			}, 60);
+			this.currentPage = Math.max(1, Math.min(this.totalPages, initialPage));
+			this.pageInputEl.value = String(this.currentPage);
+			this.pendingRestore = {
+				page: this.currentPage,
+				offsetRatio: initialOffsetRatio,
+				annotationId: this.pendingAnnotationId,
+			};
+			this.pendingAnnotationId = null;
+
+			this.getWin().requestAnimationFrame(() => {
+				if (token !== this.loadToken) return;
+				this.tryApplyPendingRestore();
+			});
 		} catch (error) {
+			this.isRestoringPosition = false;
+			this.pendingRestore = null;
 			console.error("PDFNexus failed to open PDF:", error);
 			loading.setText("Could not open this PDF file.");
 			new Notice(`PDFNexus could not open "${file.name}".`);
@@ -1105,7 +1181,8 @@ export class PDFNexusView extends ItemView {
 					needsReload &&
 					this.currentFile?.path === file.path
 				) {
-					await this.loadPdfFile(file, this.currentPage, undefined, true);
+					this.persistCurrentReadingPosition();
+					await this.loadPdfFile(file, undefined, undefined, true);
 				}
 			} catch (error) {
 				for (const id of targets) {
@@ -1143,7 +1220,8 @@ export class PDFNexusView extends ItemView {
 					needsReload &&
 					this.currentFile?.path === file.path
 				) {
-					await this.loadPdfFile(file, this.currentPage, undefined, true);
+					this.persistCurrentReadingPosition();
+					await this.loadPdfFile(file, undefined, undefined, true);
 				}
 			} catch (error) {
 				console.error("PDFNexus failed to update embedded PDF annotation:", error);
@@ -1354,7 +1432,7 @@ export class PDFNexusView extends ItemView {
 		const clamped = Math.max(0.4, Math.min(3.5, Math.round(nextZoom * 20) / 20));
 		if (Math.abs(clamped - this.zoom) < 0.01) return;
 
-		const anchorPage = this.currentPage;
+		const anchor = this.captureReadingPosition();
 		this.zoom = clamped;
 		this.zoomLabelEl.setText(`${Math.round(this.zoom * 100)}%`);
 		if (this.currentFile) {
@@ -1375,7 +1453,7 @@ export class PDFNexusView extends ItemView {
 			slot.wrapperEl.style.height = `${Math.round(slot.baseHeight * this.zoom)}px`;
 		}
 
-		this.goToPage(anchorPage, false);
+		this.scrollToPosition(anchor.page, anchor.offsetRatio, false);
 		for (const slot of this.pageSlots) {
 			const rect = slot.wrapperEl.getBoundingClientRect();
 			const scrollerRect = this.scrollerEl.getBoundingClientRect();
@@ -1392,23 +1470,117 @@ export class PDFNexusView extends ItemView {
 		this.setZoom(available / first.baseWidth);
 	}
 
-	goToPage(pageNumber: number, persist = true): void {
+	private getSlotTop(slot: PageSlot): number {
+		const scrollerRect = this.scrollerEl.getBoundingClientRect();
+		const slotRect = slot.wrapperEl.getBoundingClientRect();
+		return slotRect.top - scrollerRect.top + this.scrollerEl.scrollTop;
+	}
+
+	private captureReadingPosition(): { page: number; offsetRatio: number } {
+		if (this.pageSlots.length === 0 || this.scrollerEl.clientHeight <= 0) {
+			return { page: this.currentPage, offsetRatio: 0 };
+		}
+		const scrollTop = this.scrollerEl.scrollTop;
+		if (scrollTop <= 0) {
+			return { page: 1, offsetRatio: 0 };
+		}
+
+		let activeSlot = this.pageSlots[0]!;
+		let activeTop = this.getSlotTop(activeSlot);
+		for (const slot of this.pageSlots) {
+			const top = this.getSlotTop(slot);
+			if (top <= scrollTop + 24) {
+				activeSlot = slot;
+				activeTop = top;
+			} else {
+				break;
+			}
+		}
+
+		const height = Math.max(1, activeSlot.wrapperEl.offsetHeight);
+		const rawRatio = (scrollTop - activeTop) / height;
+		const offsetRatio = Math.max(0, Math.min(0.99, Math.round(rawRatio * 10000) / 10000));
+		return {
+			page: activeSlot.pageNumber,
+			offsetRatio,
+		};
+	}
+
+	private persistCurrentReadingPosition(): void {
+		if (
+			!this.currentFile ||
+			this.pageSlots.length === 0 ||
+			this.isRestoringPosition ||
+			this.pendingRestore ||
+			this.scrollerEl.clientHeight <= 0
+		) {
+			return;
+		}
+		const { page, offsetRatio } = this.captureReadingPosition();
+		this.currentPage = page;
+		this.pageInputEl.value = String(page);
+		this.store.setDocumentState(
+			this.currentFile.path,
+			{ lastOpenedPage: page, lastPageOffsetRatio: offsetRatio },
+			this.currentFingerprint,
+		);
+	}
+
+	private scrollToPosition(
+		pageNumber: number,
+		offsetRatio: number,
+		persist = true,
+	): void {
 		if (this.totalPages === 0) return;
-		const clamped = Math.max(1, Math.min(this.totalPages, pageNumber));
-		this.currentPage = clamped;
-		this.pageInputEl.value = String(clamped);
-		const slot = this.pageSlots[clamped - 1];
+		const clampedPage = Math.max(1, Math.min(this.totalPages, pageNumber));
+		const clampedOffset = Math.max(0, Math.min(0.99, offsetRatio));
+		this.currentPage = clampedPage;
+		this.pageInputEl.value = String(clampedPage);
+		const slot = this.pageSlots[clampedPage - 1];
 		if (slot) {
-			slot.wrapperEl.scrollIntoView({ behavior: "auto", block: "start" });
+			const slotTop = this.getSlotTop(slot);
+			const targetTop =
+				clampedOffset > 0
+					? Math.max(0, slotTop + clampedOffset * slot.wrapperEl.offsetHeight)
+					: clampedPage === 1
+						? 0
+						: Math.max(0, slotTop - 12);
+			this.scrollerEl.scrollTop = targetTop;
 			void this.renderPage(slot);
+			const nextSlot = this.pageSlots[clampedPage];
+			if (nextSlot) {
+				void this.renderPage(nextSlot);
+			}
 		}
 		if (persist && this.currentFile) {
 			this.store.setDocumentState(
 				this.currentFile.path,
-				{ lastOpenedPage: clamped },
+				{ lastOpenedPage: clampedPage, lastPageOffsetRatio: clampedOffset },
 				this.currentFingerprint,
 			);
 		}
+	}
+
+	private tryApplyPendingRestore(): void {
+		const pending = this.pendingRestore;
+		if (!pending || this.pageSlots.length === 0) return;
+		if (this.scrollerEl.clientHeight <= 0) {
+			// Tab is currently hidden/backgrounded; ResizeObserver/active-leaf-change will retry once visible.
+			return;
+		}
+		this.pendingRestore = null;
+		this.isRestoringPosition = true;
+		this.scrollToPosition(pending.page, pending.offsetRatio, false);
+		if (pending.annotationId) {
+			this.focusAnnotation(pending.annotationId);
+		}
+		this.getWin().requestAnimationFrame(() => {
+			this.isRestoringPosition = false;
+		});
+	}
+
+	goToPage(pageNumber: number, persist = true): void {
+		this.scrollToPosition(pageNumber, 0, persist);
 	}
 
 	focusAnnotation(annotationId: string): void {
@@ -1449,26 +1621,25 @@ export class PDFNexusView extends ItemView {
 	}
 
 	private updateCurrentPageFromScroll(): void {
-		if (this.pageSlots.length === 0) return;
-		const scrollTop = this.scrollerEl.scrollTop + this.scrollerEl.clientHeight * 0.25;
-		let best = this.currentPage;
-		for (const slot of this.pageSlots) {
-			if (slot.wrapperEl.offsetTop <= scrollTop) {
-				best = slot.pageNumber;
-			} else {
-				break;
-			}
+		if (
+			this.pageSlots.length === 0 ||
+			this.isRestoringPosition ||
+			this.pendingRestore ||
+			this.scrollerEl.clientHeight <= 0
+		) {
+			return;
 		}
-		if (best !== this.currentPage) {
-			this.currentPage = best;
-			this.pageInputEl.value = String(best);
-			if (this.currentFile) {
-				this.store.setDocumentState(
-					this.currentFile.path,
-					{ lastOpenedPage: best },
-					this.currentFingerprint,
-				);
-			}
+		const { page, offsetRatio } = this.captureReadingPosition();
+		if (page !== this.currentPage) {
+			this.currentPage = page;
+			this.pageInputEl.value = String(page);
+		}
+		if (this.currentFile) {
+			this.store.setDocumentState(
+				this.currentFile.path,
+				{ lastOpenedPage: page, lastPageOffsetRatio: offsetRatio },
+				this.currentFingerprint,
+			);
 		}
 	}
 
@@ -1524,23 +1695,11 @@ export class PDFNexusView extends ItemView {
 				}
 
 				if (idx === 0 && ann.noteLinks.length > 0 && ann.kind !== "highlight") {
-					const badge = el.createSpan({ cls: "pnx-ann-linked-dot" });
+					const badge = el.createSpan({
+						cls: `pnx-ann-linked-dot${isSelected ? " is-visible" : ""}`,
+					});
 					badge.style.backgroundColor = colorInfo.borderRgba;
 				}
-
-				el.addEventListener("click", (evt) => {
-					evt.stopPropagation();
-					if (evt.metaKey || evt.ctrlKey) {
-						this.toggleMultiSelect(ann.id, false);
-						return;
-					}
-					// Snapshot the clicked rect before refreshAllOverlays() recreates DOM nodes.
-					const anchorRect = el.getBoundingClientRect();
-					this.selectedAnnotationId = ann.id;
-					this.refreshAllOverlays();
-					this.renderSidebarAnnotations();
-					this.showAnnotationPopover(ann, anchorRect, evt.clientX);
-				});
 			}
 
 			// Render highlight linked-note indicator outside the opacity group so it stays crisp.
@@ -1560,6 +1719,140 @@ export class PDFNexusView extends ItemView {
 		for (const slot of this.pageSlots) {
 			this.renderPageOverlays(slot);
 		}
+	}
+
+	private hitTestAnnotationAtPoint(
+		clientX: number,
+		clientY: number,
+		pageEl?: HTMLElement | null,
+	): { ann: PdfAnnotation; anchorRect: DOMRect } | null {
+		if (!this.currentFile) return null;
+		let targetPageEl = pageEl ?? null;
+		if (!targetPageEl) {
+			for (const slot of this.pageSlots) {
+				const b = slot.wrapperEl.getBoundingClientRect();
+				if (
+					clientX >= b.left &&
+					clientX <= b.right &&
+					clientY >= b.top &&
+					clientY <= b.bottom
+				) {
+					targetPageEl = slot.wrapperEl;
+					break;
+				}
+			}
+		}
+		if (!targetPageEl) return null;
+		const pageNumber = Number(targetPageEl.dataset.pageNumber ?? "0");
+		if (!pageNumber) return null;
+		const bounds = targetPageEl.getBoundingClientRect();
+		if (bounds.width <= 0 || bounds.height <= 0) return null;
+
+		const nx = (clientX - bounds.left) / bounds.width;
+		const ny = (clientY - bounds.top) / bounds.height;
+		if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
+
+		const anns = this.store.getAnnotationsForPage(
+			this.currentFile.path,
+			pageNumber,
+			this.currentFingerprint,
+		);
+		if (anns.length === 0) return null;
+
+		const underlinePadY = Math.min(0.008, 4 / bounds.height);
+		let best: {
+			ann: PdfAnnotation;
+			rect: NormalizedRect;
+			priority: number;
+			area: number;
+		} | null = null;
+
+		for (const ann of anns) {
+			const padY = ann.kind === "underline" ? underlinePadY : 0;
+			const priority = ann.kind === "area" ? 1 : 0;
+			for (const rect of ann.rects) {
+				if (
+					nx >= rect.x &&
+					nx <= rect.x + rect.w &&
+					ny >= rect.y - padY &&
+					ny <= rect.y + rect.h + padY
+				) {
+					const area = rect.w * rect.h;
+					if (
+						!best ||
+						priority < best.priority ||
+						(priority === best.priority && area <= best.area)
+					) {
+						best = { ann, rect, priority, area };
+					}
+				}
+			}
+		}
+
+		if (!best) return null;
+		return {
+			ann: best.ann,
+			anchorRect: new DOMRect(
+				bounds.left + best.rect.x * bounds.width,
+				bounds.top + best.rect.y * bounds.height,
+				best.rect.w * bounds.width,
+				best.rect.h * bounds.height,
+			),
+		};
+	}
+
+	private handlePageAnnotationClick(evt: MouseEvent): void {
+		const down = this.pagePointerDown;
+		this.pagePointerDown = null;
+		const suppressed = this.suppressNextAnnotationClick;
+		this.suppressNextAnnotationClick = false;
+
+		if (
+			suppressed ||
+			this.dragState ||
+			this.activeTool === "area" ||
+			evt.button !== 0 ||
+			evt.detail !== 1
+		) {
+			return;
+		}
+
+		if (down && Math.hypot(evt.clientX - down.x, evt.clientY - down.y) > 4) {
+			return;
+		}
+
+		const selection = this.getWin().getSelection();
+		if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) {
+			return;
+		}
+
+		const target = evt.target as Element | null;
+		const pageEl = target?.closest<HTMLElement>(".pnx-page") ?? null;
+		if (!pageEl) return;
+
+		const hit = this.hitTestAnnotationAtPoint(evt.clientX, evt.clientY, pageEl);
+		if (!hit) {
+			if (this.selectedAnnotationId) {
+				this.selectedAnnotationId = null;
+				this.refreshAllOverlays();
+				this.renderSidebarAnnotations();
+			}
+			return;
+		}
+
+		if (evt.metaKey || evt.ctrlKey) {
+			this.toggleMultiSelect(hit.ann.id, false);
+			return;
+		}
+
+		if (down?.popoverAnnId === hit.ann.id) {
+			return;
+		}
+
+		this.selectedAnnotationId = hit.ann.id;
+		this.refreshAllOverlays();
+		this.renderSidebarAnnotations();
+		this.showAnnotationPopover(hit.ann, hit.anchorRect, evt.clientX);
 	}
 
 	private handleTextSelection(evt: MouseEvent): void {
@@ -1607,6 +1900,7 @@ export class PDFNexusView extends ItemView {
 		if (merged.length === 0) return;
 
 		if (this.activeTool === "highlight" || this.activeTool === "underline") {
+			this.suppressNextAnnotationClick = true;
 			selection.removeAllRanges();
 			void this.createTextAnnotation(
 				pageNumber,
@@ -1619,6 +1913,7 @@ export class PDFNexusView extends ItemView {
 			return;
 		}
 
+		this.suppressNextAnnotationClick = true;
 		const selectionBounds = range.getBoundingClientRect();
 		this.showSelectionToolbar(
 			selectionBounds.width > 0 ? selectionBounds : new DOMRect(evt.clientX, evt.clientY, 0, 0),
@@ -1785,8 +2080,9 @@ export class PDFNexusView extends ItemView {
 				Boolean(targetNote),
 				false,
 				(result) => {
+					if (!this.currentFile) return;
 					const ann = this.store.addAnnotation({
-						pdfPath: this.currentFile!.path,
+						pdfPath: this.currentFile.path,
 						fingerprint: this.currentFingerprint,
 						page,
 						kind,
@@ -1796,8 +2092,13 @@ export class PDFNexusView extends ItemView {
 						rects,
 					});
 					this.selectedAnnotationId = ann.id;
-					if (result.syncNow || this.store.settings.autoSyncNewAnnotations) {
+					const activeNote = this.getActiveLinkedNote();
+					if (result.syncNow && activeNote) {
 						void this.syncAnnotation(ann, false);
+					} else if (this.store.settings.autoSyncNewAnnotations && activeNote) {
+						void this.syncAnnotation(ann, true);
+					} else {
+						new Notice("Annotation saved in PDFNexus.");
 					}
 				},
 			).open();
@@ -1911,6 +2212,12 @@ export class PDFNexusView extends ItemView {
 				"title",
 				`Synced to: ${ann.noteLinks.map((l) => l.notePath).join(", ")}`,
 			);
+		}
+
+		const commentText = ann.comment.trim();
+		if (commentText) {
+			const commentEl = pop.createDiv({ cls: "pnx-popover-comment" });
+			commentEl.setText(commentText);
 		}
 
 		const colorRow = pop.createDiv({ cls: "pnx-popover-colors" });
@@ -2027,11 +2334,7 @@ export class PDFNexusView extends ItemView {
 
 		const onOutsideMouseDown = (evt: MouseEvent) => {
 			const target = evt.target as Element | null;
-			if (!target) {
-				this.hidePopover();
-				return;
-			}
-			if (!pop.contains(target) && !target.closest?.(".pnx-ann-rect")) {
+			if (!target || !pop.contains(target)) {
 				this.hidePopover();
 			}
 		};
@@ -2040,6 +2343,7 @@ export class PDFNexusView extends ItemView {
 			doc.removeEventListener("mousedown", onOutsideMouseDown);
 		};
 		this.popoverEl = pop;
+		this.popoverAnnotationId = ann.id;
 	}
 
 	private makeActionBtn(
@@ -2062,6 +2366,7 @@ export class PDFNexusView extends ItemView {
 	private hidePopover(): void {
 		this.popoverCleanup?.();
 		this.popoverCleanup = null;
+		this.popoverAnnotationId = null;
 		if (this.popoverEl) {
 			this.popoverEl.remove();
 			this.popoverEl = null;
@@ -2287,7 +2592,8 @@ export class PDFNexusView extends ItemView {
 						`Exported ${exported.exportedCount} annotation(s) to "${exported.file.name}"${skippedSuffix}.`,
 					);
 					if (result.mode === "overwrite" && this.currentFile?.path === pdf.path) {
-						await this.loadPdfFile(pdf, this.currentPage, undefined, true);
+						this.persistCurrentReadingPosition();
+						await this.loadPdfFile(pdf, undefined, undefined, true);
 					}
 					if (result.openInNativeAfterExport) {
 						await this.openInNativePdf(exported.file, this.currentPage);

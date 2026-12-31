@@ -6,7 +6,12 @@ import {
 	normalizePath,
 } from "obsidian";
 import { PROTOCOL_ACTION, VIEW_TYPE_PDF_NEXUS } from "./constants";
-import { ExportPdfAnnotationsModal, PdfPickerModal } from "./modals";
+import {
+	CleanupOrphanedAnnotationsModal,
+	ExportPdfAnnotationsModal,
+	PdfPickerModal,
+	type OrphanedShardItem,
+} from "./modals";
 import {
 	findSourcePdfFromNoteFrontmatter,
 	hasAnnotationBlockInText,
@@ -20,6 +25,7 @@ import { PDFNexusView } from "./view";
 export default class PDFNexusPlugin extends Plugin {
 	store!: PDFNexusStore;
 	private bypassNativeRedirectPaths: Set<string> = new Set();
+	private isCleaningOrphans = false;
 
 	async onload(): Promise<void> {
 		this.store = new PDFNexusStore(this);
@@ -137,6 +143,14 @@ export default class PDFNexusPlugin extends Plugin {
 					view.openExportPdfModal();
 				}
 				return true;
+			},
+		});
+
+		this.addCommand({
+			id: "cleanup-orphaned-annotations",
+			name: "Clean up orphaned annotation files",
+			callback: () => {
+				void this.promptCleanupOrphanedAnnotations();
 			},
 		});
 
@@ -411,7 +425,7 @@ export default class PDFNexusPlugin extends Plugin {
 			await leaf.setViewState({
 				type: VIEW_TYPE_PDF_NEXUS,
 				active: true,
-				state: { file: file.path, page },
+				state: page ? { file: file.path, targetPage: page } : { file: file.path },
 			});
 		} else {
 			this.app.workspace.setActiveLeaf(leaf, { focus: true });
@@ -421,6 +435,110 @@ export default class PDFNexusPlugin extends Plugin {
 		const view = leaf.view as PDFNexusView;
 		await view.loadPdfFile(file, page, annotationId);
 		return view;
+	}
+
+	async promptCleanupOrphanedAnnotations(): Promise<void> {
+		if (this.isCleaningOrphans) return;
+		this.isCleaningOrphans = true;
+		try {
+			const entries = this.store.getShardEntries();
+			if (entries.length === 0) {
+				new Notice("No orphaned annotation files found.");
+				return;
+			}
+
+			const vaultPdfs = this.app.vault
+				.getFiles()
+				.filter((f) => f.extension.toLowerCase() === "pdf");
+			const existingPdfPaths = new Set(vaultPdfs.map((f) => normalizePath(f.path)));
+			const matchedPdfPaths = new Set<string>();
+			const missingEntries: Array<{ shardKey: string; pdfPath: string; fingerprint?: string; annotationCount: number }> = [];
+
+			for (const { shardKey, doc } of entries) {
+				const normPath = doc.pdfPath ? normalizePath(doc.pdfPath) : "";
+				if (normPath && existingPdfPaths.has(normPath)) {
+					matchedPdfPaths.add(normPath);
+				} else {
+					missingEntries.push({
+						shardKey,
+						pdfPath: normPath,
+						fingerprint: doc.fingerprint,
+						annotationCount: doc.annotations.length,
+					});
+				}
+			}
+
+			if (missingEntries.length === 0) {
+				new Notice("No orphaned annotation files found.");
+				return;
+			}
+
+			// Re-link any externally moved/renamed PDFs by fingerprint before flagging as orphaned.
+			const fpNeedles = new Set<string>();
+			for (const entry of missingEntries) {
+				if (entry.fingerprint) {
+					fpNeedles.add(entry.fingerprint.trim().toLowerCase());
+				}
+			}
+
+			const relinkedShardKeys = new Set<string>();
+			let relinkedCount = 0;
+
+			if (fpNeedles.size > 0) {
+				const unmatchedPdfs = vaultPdfs.filter(
+					(f) => !matchedPdfPaths.has(normalizePath(f.path)),
+				);
+				if (unmatchedPdfs.length > 5) {
+					new Notice("Scanning vault PDFs to protect moved files…");
+				}
+				for (const pdfFile of unmatchedPdfs) {
+					if (fpNeedles.size === 0) break;
+					const fp = await computePdfFileFingerprint(this.app, pdfFile);
+					if (!fp) continue;
+					const lowerFp = fp.toLowerCase();
+					if (fpNeedles.has(lowerFp)) {
+						await this.store.bindDocumentFingerprint(pdfFile.path, fp);
+						fpNeedles.delete(lowerFp);
+						relinkedCount += 1;
+						for (const entry of missingEntries) {
+							if (entry.fingerprint?.trim().toLowerCase() === lowerFp) {
+								relinkedShardKeys.add(entry.shardKey);
+							}
+						}
+					}
+				}
+			}
+
+			const orphans: OrphanedShardItem[] = missingEntries
+				.filter((entry) => !relinkedShardKeys.has(entry.shardKey))
+				.map((entry) => ({
+					shardKey: entry.shardKey,
+					pdfPath: entry.pdfPath,
+					annotationCount: entry.annotationCount,
+				}));
+
+			if (orphans.length === 0) {
+				new Notice(
+					relinkedCount > 0
+						? `Re-linked ${relinkedCount} moved PDF${relinkedCount === 1 ? "" : "s"}. No orphaned annotation files found.`
+						: "No orphaned annotation files found.",
+				);
+				return;
+			}
+
+			new CleanupOrphanedAnnotationsModal(this.app, orphans, relinkedCount, () => {
+				void (async () => {
+					const removed = await this.store.deleteShards(
+						orphans.map((item) => item.shardKey),
+					);
+					new Notice(
+						`Removed ${removed} orphaned annotation file${removed === 1 ? "" : "s"}.`,
+					);
+				})();
+			}).open();
+		} finally {
+			this.isCleaningOrphans = false;
+		}
 	}
 
 	async openInNativePdf(file: TFile, page?: number): Promise<void> {

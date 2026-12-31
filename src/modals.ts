@@ -1,4 +1,4 @@
-import { App, FuzzySuggestModal, Modal, Setting, TFile } from "obsidian";
+import { App, FuzzySuggestModal, Modal, Setting, TFile, setIcon } from "obsidian";
 import { HIGHLIGHT_COLORS } from "./constants";
 import { FolderSuggest } from "./folderSuggest";
 import type { HighlightColorKey } from "./types";
@@ -225,10 +225,22 @@ export class AnnotationCommentModal extends Modal {
 		window.setTimeout(() => textarea.focus(), 20);
 
 		const buttonRow = contentEl.createDiv({ cls: "pnx-modal-actions" });
-		const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+		const cancelBtn = this.createActionButton(
+			buttonRow,
+			"Cancel",
+			"x",
+			"pnx-modal-btn pnx-modal-btn-cancel",
+		);
 		cancelBtn.addEventListener("click", () => this.close());
 
-		const saveBtn = buttonRow.createEl("button", { text: "Save" });
+		const saveBtn = this.createActionButton(
+			buttonRow,
+			"Save",
+			"check",
+			this.canSync
+				? "pnx-modal-btn pnx-modal-btn-secondary"
+				: "pnx-modal-btn pnx-modal-btn-primary mod-cta",
+		);
 		saveBtn.addEventListener("click", () => {
 			this.onSubmit({
 				comment: this.commentValue,
@@ -239,10 +251,12 @@ export class AnnotationCommentModal extends Modal {
 		});
 
 		if (this.canSync) {
-			const syncBtn = buttonRow.createEl("button", {
-				text: this.isAlreadySynced ? "Save & update note" : "Save & add to note",
-				cls: "mod-cta",
-			});
+			const syncBtn = this.createActionButton(
+				buttonRow,
+				this.isAlreadySynced ? "Save & update note" : "Save & add to note",
+				this.isAlreadySynced ? "refresh-cw" : "file-plus",
+				"pnx-modal-btn pnx-modal-btn-primary mod-cta",
+			);
 			syncBtn.addEventListener("click", () => {
 				this.onSubmit({
 					comment: this.commentValue,
@@ -252,6 +266,25 @@ export class AnnotationCommentModal extends Modal {
 				this.close();
 			});
 		}
+	}
+
+	private createActionButton(
+		parent: HTMLElement,
+		label: string,
+		iconName: string,
+		cls: string,
+	): HTMLButtonElement {
+		const btn = parent.createEl("button", {
+			cls,
+			attr: { type: "button" },
+		});
+		const iconEl = btn.createSpan({
+			cls: "pnx-modal-btn-icon",
+			attr: { "aria-hidden": "true" },
+		});
+		setIcon(iconEl, iconName);
+		btn.createSpan({ text: label });
+		return btn;
 	}
 
 	onClose(): void {
@@ -455,6 +488,96 @@ export class ExportPdfAnnotationsModal extends Modal {
 		});
 
 		renderModeDetail();
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+export interface OrphanedShardItem {
+	shardKey: string;
+	pdfPath: string;
+	annotationCount: number;
+}
+
+export class CleanupOrphanedAnnotationsModal extends Modal {
+	constructor(
+		app: App,
+		private readonly orphans: OrphanedShardItem[],
+		private readonly relinkedCount: number,
+		private readonly onConfirm: () => void,
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("pnx-modal");
+
+		contentEl.createEl("h2", { text: "Clean up orphaned annotation files" });
+
+		const totalAnnotations = this.orphans.reduce(
+			(sum, item) => sum + item.annotationCount,
+			0,
+		);
+		const summaryParts = [
+			`Found ${this.orphans.length} orphaned annotation file${this.orphans.length === 1 ? "" : "s"} (${totalAnnotations} annotation${totalAnnotations === 1 ? "" : "s"}) whose source PDF no longer exists in this vault.`,
+		];
+		if (this.relinkedCount > 0) {
+			summaryParts.push(
+				`Automatically re-linked ${this.relinkedCount} moved PDF${this.relinkedCount === 1 ? "" : "s"} by fingerprint.`,
+			);
+		}
+		contentEl.createEl("p", {
+			cls: "pnx-modal-message",
+			text: summaryParts.join(" "),
+		});
+
+		const listEl = contentEl.createDiv({ cls: "pnx-orphan-list" });
+		for (const item of this.orphans) {
+			const row = listEl.createDiv({ cls: "pnx-orphan-row" });
+			row.createSpan({
+				cls: "pnx-orphan-path",
+				text: item.pdfPath || `${item.shardKey}.json`,
+				attr: { title: item.pdfPath || `${item.shardKey}.json` },
+			});
+			row.createSpan({
+				cls: "pnx-orphan-meta",
+				text: `${item.annotationCount} annotation${item.annotationCount === 1 ? "" : "s"}`,
+			});
+		}
+
+		const buttonRow = contentEl.createDiv({ cls: "pnx-modal-actions" });
+		const cancelBtn = buttonRow.createEl("button", {
+			cls: "pnx-modal-btn pnx-modal-btn-cancel",
+			attr: { type: "button" },
+		});
+		const cancelIcon = cancelBtn.createSpan({
+			cls: "pnx-modal-btn-icon",
+			attr: { "aria-hidden": "true" },
+		});
+		setIcon(cancelIcon, "x");
+		cancelBtn.createSpan({ text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+
+		const deleteBtn = buttonRow.createEl("button", {
+			cls: "pnx-modal-btn pnx-modal-btn-warning mod-warning",
+			attr: { type: "button" },
+		});
+		const deleteIcon = deleteBtn.createSpan({
+			cls: "pnx-modal-btn-icon",
+			attr: { "aria-hidden": "true" },
+		});
+		setIcon(deleteIcon, "trash-2");
+		deleteBtn.createSpan({
+			text: `Delete ${this.orphans.length} file${this.orphans.length === 1 ? "" : "s"}`,
+		});
+		deleteBtn.addEventListener("click", () => {
+			this.onConfirm();
+			this.close();
+		});
 	}
 
 	onClose(): void {

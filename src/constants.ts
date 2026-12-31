@@ -60,6 +60,7 @@ export const DEFAULT_SETTINGS: PDFNexusSettings = {
 	assetsSubfolder: "assets",
 	autoSyncNewAnnotations: true,
 	autoOpenPdfInNexus: false,
+	deleteAnnotationsOnPdfDelete: false,
 	defaultHighlightColor: "yellow",
 	defaultZoom: 1.25,
 	includeNativePageLink: true,

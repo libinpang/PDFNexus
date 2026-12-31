@@ -143,6 +143,8 @@
 | Default highlight color | `Yellow` | 默认高亮/下划线颜色。 |
 | Default zoom | `1.25` | 首次打开 PDF 的默认缩放比例。 |
 | Show sidebar by default | `开启` | 打开 PDFNexus 时默认展开右侧边栏。 |
+| Delete annotations when PDF is deleted | `关闭` | 删除 PDF 时自动移除对应的标注分片文件；默认关闭，以便在仓库外移动或恢复 PDF 时仍可通过文档指纹找回标注。 |
+| Clean up orphaned annotation files | *（操作）* | 扫描原 PDF 已不存在的孤立标注文件（会先通过文档指纹自动重新关联已移动的 PDF），确认后一键清理；也可通过命令面板运行 `Clean up orphaned annotation files`。 |
 
 ---
 

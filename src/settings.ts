@@ -245,5 +245,37 @@ export class PDFNexusSettingTab extends PluginSettingTab {
 						});
 					}),
 			);
+
+		new Setting(containerEl)
+			.setName("Storage and cleanup")
+			.setHeading();
+
+		new Setting(containerEl)
+			.setName("Delete annotations when PDF is deleted")
+			.setDesc(
+				"Automatically remove a PDF's stored annotation file when the PDF is deleted. Disabled by default so externally moved or restored PDFs can recover annotations by fingerprint.",
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.store.settings.deleteAnnotationsOnPdfDelete)
+					.onChange(async (value) => {
+						await this.plugin.store.updateSettings({
+							deleteAnnotationsOnPdfDelete: value,
+						});
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("Clean up orphaned annotation files")
+			.setDesc(
+				"Scan for annotation files whose source PDF no longer exists in this vault (re-linking any moved PDFs by fingerprint) and delete orphaned files.",
+			)
+			.addButton((button) =>
+				button
+					.setButtonText("Scan & clean up")
+					.onClick(() => {
+						void this.plugin.promptCleanupOrphanedAnnotations();
+					}),
+			);
 	}
 }

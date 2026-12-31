@@ -227,6 +227,11 @@ export class PDFNexusStore {
 			fingerprint: fp,
 			pdfPath: normPath,
 			lastOpenedPage: value.lastOpenedPage,
+			lastPageOffsetRatio:
+				typeof value.lastPageOffsetRatio === "number" &&
+				Number.isFinite(value.lastPageOffsetRatio)
+					? Math.max(0, Math.min(0.99, value.lastPageOffsetRatio))
+					: undefined,
 			lastZoom: value.lastZoom,
 			lastNotePath: value.lastNotePath ? normalizePath(value.lastNotePath) : undefined,
 			annotations: Array.isArray(value.annotations)
@@ -271,6 +276,8 @@ export class PDFNexusStore {
 			fingerprint: primary.fingerprint ?? secondary.fingerprint,
 			pdfPath,
 			lastOpenedPage: primary.lastOpenedPage ?? secondary.lastOpenedPage,
+			lastPageOffsetRatio:
+				primary.lastPageOffsetRatio ?? secondary.lastPageOffsetRatio,
 			lastZoom: primary.lastZoom ?? secondary.lastZoom,
 			lastNotePath: primary.lastNotePath ?? secondary.lastNotePath,
 			annotations,
@@ -451,6 +458,29 @@ export class PDFNexusStore {
 
 	getAllDocuments(): PdfDocumentRecord[] {
 		return Array.from(this.shards.values());
+	}
+
+	getShardEntries(): Array<{ shardKey: string; doc: PdfDocumentRecord }> {
+		return Array.from(this.shards.entries()).map(([shardKey, doc]) => ({
+			shardKey,
+			doc,
+		}));
+	}
+
+	async deleteShards(shardKeys: string[]): Promise<number> {
+		let removed = 0;
+		for (const shardKey of shardKeys) {
+			if (!this.shards.has(shardKey)) continue;
+			this.shards.delete(shardKey);
+			this.markShardDeleted(shardKey);
+			removed += 1;
+		}
+		if (removed > 0) {
+			this.rebuildIndices();
+			await this.flushDirtyShards();
+			this.emit();
+		}
+		return removed;
 	}
 
 	/**
@@ -905,7 +935,12 @@ export class PDFNexusStore {
 
 	setDocumentState(
 		pdfPath: string,
-		patch: Partial<Pick<PdfDocumentRecord, "lastOpenedPage" | "lastZoom" | "lastNotePath">>,
+		patch: Partial<
+			Pick<
+				PdfDocumentRecord,
+				"lastOpenedPage" | "lastPageOffsetRatio" | "lastZoom" | "lastNotePath"
+			>
+		>,
 		fingerprint?: string,
 	): void {
 		const { shardKey, doc } = this.ensureDocumentEntry(pdfPath, fingerprint);
@@ -913,6 +948,13 @@ export class PDFNexusStore {
 		if (patch.lastOpenedPage !== undefined && doc.lastOpenedPage !== patch.lastOpenedPage) {
 			doc.lastOpenedPage = patch.lastOpenedPage;
 			changed = true;
+		}
+		if (patch.lastPageOffsetRatio !== undefined) {
+			const clamped = Math.round(Math.max(0, Math.min(0.99, patch.lastPageOffsetRatio)) * 10000) / 10000;
+			if (doc.lastPageOffsetRatio !== clamped) {
+				doc.lastPageOffsetRatio = clamped;
+				changed = true;
+			}
 		}
 		if (patch.lastZoom !== undefined && doc.lastZoom !== patch.lastZoom) {
 			doc.lastZoom = patch.lastZoom;
@@ -983,9 +1025,14 @@ export class PDFNexusStore {
 
 		for (const [shardKey, doc] of Array.from(this.shards.entries())) {
 			if (doc.pdfPath === norm) {
-				// Preserve fingerprinted shards that have annotations so external move/rename
-				// (which Obsidian sees as delete + create) recovers all annotations when reopened.
-				if (doc.fingerprint && doc.annotations.length > 0) {
+				// Preserve fingerprinted shards that have annotations by default so external
+				// move/rename (which Obsidian sees as delete + create) recovers all annotations
+				// when reopened, unless the user enables automatic deletion on PDF delete.
+				if (
+					!this.settingsData.deleteAnnotationsOnPdfDelete &&
+					doc.fingerprint &&
+					doc.annotations.length > 0
+				) {
 					if (this.pathIndex.get(norm) === shardKey) {
 						this.pathIndex.delete(norm);
 					}

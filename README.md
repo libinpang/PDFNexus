@@ -143,6 +143,8 @@ Click the **Download** button in the toolbar, run `Export annotations to PDF` fr
 | Default highlight color | `Yellow` | Initial highlight/underline color. |
 | Default zoom | `1.25` | Initial zoom level for newly opened PDFs. |
 | Show sidebar by default | `ON` | Show the Linked Notes & Annotations sidebar on open. |
+| Delete annotations when PDF is deleted | `OFF` | Automatically remove a PDF's stored annotation file when the PDF is deleted. Disabled by default so externally moved or restored PDFs can recover annotations by fingerprint. |
+| Clean up orphaned annotation files | *(action)* | Scan for annotation files whose source PDF no longer exists in the vault (automatically re-linking moved PDFs by fingerprint) and delete orphaned files. Also available via Command Palette (`Clean up orphaned annotation files`). |
 
 ---
 
